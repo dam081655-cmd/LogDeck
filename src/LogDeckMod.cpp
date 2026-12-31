@@ -54,7 +54,9 @@ bool gWantText = false;                  // GUI butuh keyboard
 std::deque<std::string> gViewLog, gViewOut; // salinan untuk GUI
 
 struct Plugin {
-  std::string name, tag, needle, last;
+  std::string name, tag, needle, last, about, error;
+  double errorToast = 0;
+  bool announced = false;
   double seen = 0, toastAt = 0;
   int count = 0;
   bool loaded = false, failed = false;
@@ -125,6 +127,10 @@ void loadPlugins() {
     m.name = jsonText(json, "name");
     if (m.name.empty()) continue;
     m.tag = lower(m.name);
+    m.about = jsonText(json, "description");
+    std::string plain = m.tag;
+    plain.erase(std::remove(plain.begin(), plain.end(), ' '), plain.end());
+    if (m.about.empty() && plain.find("netherwater") != std::string::npos) m.about = "Lets you place water in the Nether";
     const std::string entry = jsonText(json, "entry");
     if (entry.size() > 3 && entry.compare(entry.size() - 3, 3, ".so") == 0) m.needle = "/" + entry;
     gPlugins.push_back(std::move(m));
@@ -141,6 +147,12 @@ void checkLoaded() {
     for (auto &m : gPlugins)
       if (!m.needle.empty() && std::strstr(line, m.needle.c_str())) m.loaded = true, m.failed = false;
   std::fclose(file);
+  // sekali per sesi: kasih tahu mod ke-load dan fungsinya
+  for (auto &m : gPlugins)
+    if (m.loaded && !m.announced && m.error.empty() && m.tag != "logdeck") {
+      m.announced = true;
+      gNewToasts.push_back(m.name + " loaded, no errors" + (m.about.empty() ? "" : " - " + m.about));
+    }
 }
 
 std::string tagOf(const std::string &entry) {
@@ -154,21 +166,26 @@ bool sameTag(const std::string &tag, const std::string &name) {
 }
 
 // Catat aktivitas mod dari log-nya.
-void track(double time, const char *entry) {
+void track(double time, const char *entry, char level) {
   const std::string all = lower(entry), tag = tagOf(all);
+  const char *colon = std::strchr(entry, ':');
+  std::string message = colon ? colon + 1 : entry;
+  while (!message.empty() && (message.back() == '\n' || message.back() == '\r')) message.pop_back();
+  const bool bad = rank(level) >= rank('E');
   for (auto &m : gPlugins) {
-    if (!m.needle.empty() && !m.loaded && all.find("dlopen failed") != std::string::npos &&
-        all.find(lower(m.needle.substr(1))) != std::string::npos)
-      m.failed = true;
-    if (!sameTag(tag, m.tag) || time <= m.seen) continue;
+    // baris error yang menyebut file .so mod ini (gagal load / crash) juga dihitung miliknya
+    const bool blamed = !m.needle.empty() && (bad || all.find("dlopen failed") != std::string::npos) &&
+                        all.find(lower(m.needle.substr(1))) != std::string::npos;
+    if (!(sameTag(tag, m.tag) || blamed) || time <= m.seen) continue;
     m.seen = time;
     ++m.count;
-    const char *colon = std::strchr(entry, ':');
-    m.last = colon ? colon + 1 : entry;
-    while (!m.last.empty() && (m.last.back() == '\n' || m.last.back() == '\r')) m.last.pop_back();
-    if (gPrimed && realNow() - time < 5 && time - m.toastAt > 8) {
-      m.toastAt = time;
-      gNewToasts.push_back(m.name);
+    m.last = message;
+    if (bad || blamed) m.error = message;
+    if (blamed && !m.loaded) m.failed = true;
+    double &toasted = bad || blamed ? m.errorToast : m.toastAt;
+    if (gPrimed && realNow() - time < 5 && time - toasted > 8) {
+      toasted = time;
+      gNewToasts.push_back(bad || blamed ? m.name + " error: " + message.substr(0, 60) : m.name + ": working, no errors");
     }
   }
 }
@@ -206,13 +223,13 @@ void readLog(const Settings &s) {
       continue;
     }
     ++total;
-    if (pid == getpid()) track(time, line + offset);
+    if (pid == getpid()) track(time, line + offset, level);
     if (s.pause || time <= gClearedAt || rank(level) < rank(s.level[0])) continue;
     if (s.source == 1 && (pid != getpid() || fromPlugin(line + offset, level))) continue;
     if (s.source == 2 && !fromPlugin(line + offset, level)) continue;
     std::string text = std::string(1, level) + " " + (line + offset);
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
-    if (!s.filter.empty() && text.find(s.filter) == std::string::npos) continue;
+    if (!s.filter.empty() && lower(text).find(lower(s.filter)) == std::string::npos) continue;
     gLog.push_back(std::move(text));
     if (gLog.size() > 300) gLog.pop_front();
   }
@@ -338,6 +355,7 @@ void worker() {
         gClearedAt = now.tv_sec + now.tv_nsec / 1e9;
         gLog.clear();
         gOut.clear();
+        for (auto &m : gPlugins) m.error.clear();
       }
     }
     if (s.enabled) {
@@ -382,7 +400,11 @@ EGLBoolean (*gSwap)(EGLDisplay, EGLSurface) = nullptr;
 pl::memory::HookHandle gSwapHook;
 bool gOpen = false;
 char gCode[4096] = "print('hello')";
-char gFilter[100] = "";
+char gQuery[5][100] = {}; // Logs, Script, Theme, Settings, Mods
+
+bool match(const std::string &text, int page) {
+  return !gQuery[page][0] || lower(text).find(lower(gQuery[page])) != std::string::npos;
+}
 int gLevel = 0;
 
 bool onTouch(const pl::input::TouchEvent &e) {
@@ -1048,6 +1070,7 @@ void scriptPage() {
   const float ease = 1 - (1 - appear) * (1 - appear) * (1 - appear);
   for (size_t i = 0; i < gViewOut.size(); ++i) {
     const std::string &line = gViewOut[i];
+    if (!match(line, 1)) continue;
     const bool error = line.rfind("error:", 0) == 0, last = i + 1 == gViewOut.size();
     const float show = last ? ease : 1;
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1149,13 +1172,18 @@ void glassRow(float width) {
 
 void themePage() {
   const float u = unit(), width = ImGui::GetContentRegionAvail().x;
-  glassRow(width);
+  const bool glassHit = match("liquid glass clarity", 2);
+  const bool pickHit = match("accent background hue saturation brightness color", 2);
+  const bool swatchHit = match("color palette white gray black red orange yellow green cyan blue purple", 2);
+  if (!glassHit && !pickHit && !swatchHit) ImGui::TextDisabled("No results.");
+  if (glassHit) glassRow(width);
   static const char *targets[] = {"Accent", "Background"};
   static Spring thumb;
   static int target = 0;
-  segmented(targets, 2, target, thumb, width);
+  if (pickHit) segmented(targets, 2, target, thumb, width);
   float *color = gHsv[target == 0 ? 1 : 0];
 
+  if (pickHit) {
   const ImVec2 box = ImGui::GetCursorScreenPos();
   surface(ImGui::GetWindowDrawList(), box, ImVec2(box.x + width, box.y + u * 10.2f), u * .8f);
   ImGui::SetCursorScreenPos(ImVec2(box.x + u, box.y + u * .6f));
@@ -1166,11 +1194,12 @@ void themePage() {
   ImGui::EndGroup();
   ImGui::SetCursorScreenPos(box);
   ImGui::Dummy(ImVec2(width, u * 10.2f));
+  }
 
   const int quick[] = {0xFFFFFF, 0x8E8E93, 0x000000, 0xFF453A, 0xFF9F0A, 0xFFD60A, 0x30D158, 0x40C8E0, 0x0A84FF, 0xBF5AF2};
   const float cell = width / 10;
   const ImVec2 p = ImGui::GetCursorScreenPos();
-  for (int i = 0; i < 10; ++i) {
+  for (int i = 0; swatchHit && i < 10; ++i) {
     ImGui::PushID(i);
     ImGui::SetCursorScreenPos(ImVec2(p.x + cell * i, p.y));
     const ImVec4 swatch = rgb(quick[i]);
@@ -1197,9 +1226,14 @@ bool gEdit = false;
 
 void settingsPage() {
   const float u = unit();
-  ImGui::TextDisabled("Panel size");
-  if (pill("Edit panel", u * 8, 0)) gEdit = true;
-  ImGui::Dummy(ImVec2(0, u * .5f));
+  const bool panelHit = match("panel size width height edit resize", 3), uiHit = match("ui size scale zoom", 3);
+  if (!panelHit && !uiHit) ImGui::TextDisabled("No results.");
+  if (panelHit) {
+    ImGui::TextDisabled("Panel size");
+    if (pill("Edit panel", u * 8, 0)) gEdit = true;
+    ImGui::Dummy(ImVec2(0, u * .5f));
+  }
+  if (!uiHit) return;
   ImGui::TextDisabled("UI size  %d%%", static_cast<int>(gSize[2] * 100 + .5f));
   if (pill("-", u * 4, 1)) gSize[2] = ImMax(gSize[2] - .05f, .8f), saveSize();
   ImGui::SameLine();
@@ -1245,7 +1279,7 @@ bool resetIcon(ImVec2 c) {
   const float turn = (1 - left * left * left) * IM_PI * 2, r = u * .36f;
   const ImVec4 back = mix(fill(), theme().accent, hot), ink = mix(theme().text, inkOn(theme().accent), hot);
   ImDrawList *d = ImGui::GetWindowDrawList();
-  const float size = u * (active ? .72f : .82f);
+  const float size = u * (active ? .9f : 1);
   frost(d, ImVec2(c.x - size, c.y - size), ImVec2(c.x + size, c.y + size), size, back, glassOn() ? .2f + .6f * hot : 1);
   const float end = turn + IM_PI * 1.6f;
   d->PathArcTo(c, r, turn, end, 24);
@@ -1259,7 +1293,7 @@ bool resetIcon(ImVec2 c) {
 
 // hijau berdenyut = baru saja nulis log
 void modsPage() {
-  const float u = unit(), width = ImGui::GetContentRegionAvail().x - u * .4f, height = u * 3.6f;
+  const float u = unit(), width = ImGui::GetContentRegionAvail().x - u * .4f;
   ImDrawList *d = ImGui::GetWindowDrawList();
   const ImVec2 top = ImGui::GetCursorScreenPos();
   d->AddText(ImVec2(top.x + u * .2f, top.y + u * .3f), col(theme().text), "Popup when a mod is active");
@@ -1268,22 +1302,30 @@ void modsPage() {
   if (gViewPlugins.empty()) ImGui::TextDisabled("No mods found.");
   const double now = realNow();
   for (const auto &m : gViewPlugins) {
+    const bool active = m.seen > 0 && now - m.seen < 3, wrong = m.failed || !m.error.empty();
+    const std::string about = m.about.empty() ? "No description from this mod" : m.about;
+    const std::string status = wrong ? "Error: " + (m.error.empty() ? std::string("failed to load") : m.error)
+                               : active   ? "Working, no errors"
+                               : m.loaded ? "Loaded, no errors"
+                               : m.needle.empty() ? "Status unknown"
+                                                  : "Not loaded";
+    if (!match(m.name + " " + about + " " + status, 4)) continue;
+    const float wrap = width - u * 2.6f;
+    const float aboutH = ImGui::CalcTextSize(about.c_str(), nullptr, false, wrap).y;
+    const float statusH = ImGui::CalcTextSize(status.c_str(), nullptr, false, wrap).y;
+    const float height = u * 2.9f + aboutH + statusH;
     const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + width, p.y + height);
-    const bool active = m.seen > 0 && now - m.seen < 3;
     d->AddRectFilled(p, q, col(theme().text, .07f), u * .8f);
     const ImVec2 dot(p.x + u, p.y + u * 1.1f);
-    const ImVec4 green = rgb(0x30D158);
-    const ImVec4 color = active ? green : m.failed ? rgb(0xFF453A) : m.loaded ? theme().text : gray();
-    if (active) d->AddCircleFilled(dot, u * (.45f + .15f * ImSin(static_cast<float>(ImGui::GetTime()) * 8)), col(green, .3f));
+    const ImVec4 green = rgb(0x30D158), red = rgb(0xFF453A);
+    const ImVec4 color = wrong ? red : active ? green : m.loaded ? theme().text : gray();
+    if (active) d->AddCircleFilled(dot, u * (.45f + .15f * ImSin(static_cast<float>(ImGui::GetTime()) * 8)), col(color, .3f));
     d->AddCircleFilled(dot, u * .28f, col(color));
-    const char *state = active ? "Active now" : m.failed ? "Failed to load" : m.loaded ? "Loaded"
-                        : m.needle.empty() ? "Unknown" : "Not loaded";
-    char info[80];
-    std::snprintf(info, sizeof(info), "%s  |  %d log", state, m.count);
-    d->PushClipRect(p, ImVec2(q.x - u * .5f, q.y), true);
-    d->AddText(ImVec2(p.x + u * 1.9f, p.y + u * .6f), col(theme().text), m.name.c_str());
-    d->AddText(ImVec2(p.x + u * 1.9f, p.y + u * 2.1f), col(gray()), m.last.empty() ? info : (std::string(info) + "  |" + m.last).c_str());
-    d->PopClipRect();
+    const ImVec2 at(p.x + u * 1.9f, p.y + u * .6f);
+    d->AddText(at, col(theme().text), m.name.c_str());
+    ImFont *font = ImGui::GetFont();
+    d->AddText(font, u, ImVec2(at.x, at.y + u * 1.4f), col(gray()), about.c_str(), nullptr, wrap);
+    d->AddText(font, u, ImVec2(at.x, at.y + u * 1.7f + aboutH), col(wrong ? red : active || m.loaded ? green : gray()), status.c_str(), nullptr, wrap);
     ImGui::Dummy(ImVec2(width, height));
   }
 }
@@ -1294,7 +1336,7 @@ void drawToast(float w) {
   static float left = 0;
   static Spring drop;
   if (!gPopup) gToasts.clear();
-  if (left <= 0 && !gToasts.empty()) name = gToasts.front() + " is active", gToasts.pop_front(), left = 2.2f;
+  if (left <= 0 && !gToasts.empty()) name = gToasts.front(), gToasts.pop_front(), left = 3.5f;
   left -= ImGui::GetIO().DeltaTime;
   const float show = drop.to(left > 0 ? 1.0f : 0.0f);
   if (name.empty() || show < .02f) return;
@@ -1303,7 +1345,7 @@ void drawToast(float w) {
   ImDrawList *d = ImGui::GetForegroundDrawList();
   if (glassOn()) gPanes.push_back({p.x, p.y, wide, high, high / 2, 1, u});
   frost(d, p, ImVec2(p.x + wide, p.y + high), high / 2, glassOn() ? theme().text : theme().card, glassOn() ? .08f : 1);
-  d->AddCircleFilled(ImVec2(p.x + u, p.y + high / 2), u * .28f, col(rgb(0x30D158)));
+  d->AddCircleFilled(ImVec2(p.x + u, p.y + high / 2), u * .28f, col(rgb(name.find(" error: ") == std::string::npos ? 0x30D158 : 0xFF453A)));
   d->AddText(ImVec2(p.x + u * 1.8f, p.y + (high - u) / 2), col(theme().text), name.c_str());
 }
 
@@ -1374,12 +1416,15 @@ void logoButton(float w, float h, std::vector<ImVec4> &rects) {
 }
 
 // Tombol cari di header: dipencet akan melebar ke kiri dan berganti warna.
-float searchPill(ImVec2 right, float maxWidth) {
+float searchPill(ImVec2 right, float maxWidth, int page) {
+  char (&query)[100] = gQuery[page];
+  static int shown = 0;
   static Spring grow;
   static bool open = false, focus = false;
-  if (gFilter[0]) open = true;
+  if (shown != page) shown = page, open = query[0] != 0, focus = false;
+  if (query[0]) open = true;
   const float u = unit(), h = u * 2;
-  const float width = h + (maxWidth - h) * ImClamp(grow.to(open ? 1.0f : 0.0f), 0.0f, 1.03f);
+  const float width = h + (ImMax(maxWidth, h) - h) * ImClamp(grow.to(open ? 1.0f : 0.0f), 0.0f, 1.03f);
   const ImVec2 p(right.x - width, right.y - h / 2), q(right.x, right.y + h / 2);
   const ImVec4 back = open ? theme().accent : fill(), ink = open ? inkOn(theme().accent) : theme().text;
   ImDrawList *d = ImGui::GetWindowDrawList();
@@ -1396,14 +1441,15 @@ float searchPill(ImVec2 right, float maxWidth) {
     ImGui::PushStyleColor(ImGuiCol_TextDisabled, mix(ink, back, .35f));
     ImGui::SetNextItemWidth(width - h * 2);
     if (focus) ImGui::SetKeyboardFocusHere(), focus = false;
-    if (ImGui::InputTextWithHint("##search", "Search", gFilter, sizeof(gFilter))) gSet.filter = gFilter;
+    if (ImGui::InputTextWithHint(("##search" + std::to_string(page)).c_str(), "Search", query, sizeof(query)) && page == 0)
+      gSet.filter = query;
     ImGui::PopStyleColor(5);
     ImGui::PopStyleVar();
     // silang: hapus pencarian lalu menciut lagi
     ImGui::SetCursorScreenPos(ImVec2(q.x - h, p.y));
     if (tap("closeSearch", ImVec2(h, h))) {
-      gFilter[0] = 0;
-      gSet.filter.clear();
+      query[0] = 0;
+      if (page == 0) gSet.filter.clear();
       open = false;
     }
     const ImVec2 x(q.x - h / 2, right.y);
@@ -1451,8 +1497,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
                                                   col(ImVec4(0, 0, 0, 1), .045f), rounding + g);
   }
   ImDrawList *d = ImGui::GetWindowDrawList();
-  d->AddRectFilled(p, ImVec2(p.x + side, p.y + size.y), glassOn() ? col(theme().bg, .28f) : col(theme().side), rounding,
-                   ImDrawFlags_RoundCornersLeft);
+  surface(d, ImVec2(p.x + u * .55f, p.y + u * .55f), ImVec2(p.x + side, p.y + size.y - u * .6f), u * .9f);
 
   const auto move = [&](const char *id, ImVec2 at, ImVec2 area) {
     ImGui::SetCursorScreenPos(at);
@@ -1463,34 +1508,33 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
     }
   };
   move("drag1", p, ImVec2(side, top));
-  drawLogo(d, ImVec2(p.x + u, p.y + u * .9f), u * 1.7f);
-  boldText(d, ImGui::GetFont(), u, ImVec2(p.x + u * 3.2f, p.y + u * 1.25f), col(theme().text), "LogDeck");
+  drawLogo(d, ImVec2(p.x + u * 1.25f, p.y + u * 1.2f), u * 1.7f);
+  boldText(d, ImGui::GetFont(), u, ImVec2(p.x + u * 3.45f, p.y + u * 1.55f), col(theme().text), "LogDeck");
 
   // menu samping
   const char *names[] = {"Logs", "Script", "Theme", "Settings", "Mods"};
   const float y = p.y + top + marker.to(static_cast<float>(current)) * (row + gap);
-  frost(d, ImVec2(p.x + u * .5f, y), ImVec2(p.x + side - u * .5f, y + row), u * .65f, theme().accent, .28f);
+  frost(d, ImVec2(p.x + u * .85f, y), ImVec2(p.x + side - u * .3f, y + row), u * .65f, theme().accent, .28f);
   for (int i = 0; i < 5; ++i) {
-    const ImVec2 at(p.x + u * .5f, p.y + top + i * (row + gap));
+    const ImVec2 at(p.x + u * .85f, p.y + top + i * (row + gap));
     ImGui::SetCursorScreenPos(at);
-    if (tap(names[i], ImVec2(side - u, row)) && current != i) current = i, slide = Spring{}, gEdit = false;
-    drawIcon(d, i, ImVec2(at.x + u * .5f, at.y + (row - u * 1.6f) / 2), u * 1.6f, i == current);
-    d->AddText(ImVec2(at.x + u * 2.7f, at.y + (row - u) / 2), col(i == current && !glassOn() ? inkOn(theme().accent) : theme().text), names[i]);
+    if (tap(names[i], ImVec2(side - u * 1.15f, row)) && current != i) current = i, slide = Spring{}, gEdit = false;
+    drawIcon(d, i, ImVec2(at.x + u * .4f, at.y + (row - u * 1.6f) / 2), u * 1.6f, i == current);
+    d->AddText(ImVec2(at.x + u * 2.5f, at.y + (row - u) / 2), col(i == current && !glassOn() ? inkOn(theme().accent) : theme().text), names[i]);
   }
 
   // toolbar atas: judul, cari / reset, tombol tutup
   surface(d, ImVec2(p.x + side + u * .6f, p.y + u * .55f), ImVec2(p.x + size.x - u * .6f, p.y + u * 3.55f), u * .9f);
   ImFont *big = gBig ? gBig : ImGui::GetFont();
   const float titleEnd = p.x + side + u * 1.4f + big->CalcTextSizeA(u * 1.55f, FLT_MAX, 0, names[current]).x;
-  const ImVec2 c(p.x + size.x - u * 2.0f, p.y + u * 2.05f), right(c.x - u * 1.25f, c.y);
-  float left = c.x - u;
-  if (current == 0) {
-    std::lock_guard<std::mutex> lock(gMutex);
-    left = searchPill(right, ImMin(u * 18, right.x - titleEnd - u));
-  }
-  if (current == 2 || current == 3) {
-    left = right.x - u * 2;
-    if (resetIcon(ImVec2(right.x - u, c.y))) {
+  const ImVec2 c(p.x + size.x - u * 2.0f, p.y + u * 2.05f), right(c.x - u * 1.4f, c.y);
+  // search bergeser memberi tempat untuk tombol reset, lalu balik lagi
+  static Spring shift;
+  const bool extra = current == 2 || current == 3;
+  const float slid = shift.to(extra ? 1.0f : 0.0f);
+  if (extra || slid > .05f) {
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ImClamp(slid, 0.0f, 1.0f));
+    if (resetIcon(ImVec2(right.x - u, c.y)) && extra) {
       if (current == 2) {
         const float base[2][3] = {{0, 0, 0}, {0, 0, 1}};
         std::memcpy(gHsv, base, sizeof(gHsv));
@@ -1502,13 +1546,22 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
         saveSize();
       }
     }
+    ImGui::PopStyleVar();
   }
-  move("drag2", ImVec2(p.x + side, p.y), ImVec2(left - p.x - side, head));
-  boldText(d, big, u * 1.55f, ImVec2(p.x + side + u * 1.4f, p.y + u * 1.27f), col(theme().text), names[current]);
+  float left;
+  {
+    const float edge = right.x - u * 2.4f * slid;
+    const float fit = edge - titleEnd - u; // sempit: kotak cari boleh menutupi judul
+    std::lock_guard<std::mutex> lock(gMutex);
+    left = searchPill(ImVec2(edge, c.y), fit >= u * 9 ? ImMin(u * 18, fit) : edge - (p.x + side + u * 1.4f), current);
+  }
+  move("drag2", ImVec2(p.x + side, p.y), ImVec2(ImMax(left - p.x - side, u), head));
+  const float seen = ImClamp((left - titleEnd) / u + 1, 0.0f, 1.0f); // judul memudar, tidak hilang mendadak
+  boldText(d, big, u * 1.55f, ImVec2(p.x + side + u * 1.4f, p.y + u * 1.27f), col(theme().text, seen), names[current]);
   ImGui::SetCursorScreenPos(ImVec2(c.x - u, c.y - u));
   if (tap("close", ImVec2(u * 2, u * 2))) gOpen = false;
-  frost(d, ImVec2(c.x - u * .75f, c.y - u * .75f), ImVec2(c.x + u * .75f, c.y + u * .75f), u * .75f, theme().text, ImGui::IsItemActive() ? .3f : .12f);
-  const float r = u * .24f;
+  frost(d, ImVec2(c.x - u, c.y - u), ImVec2(c.x + u, c.y + u), u, theme().text, ImGui::IsItemActive() ? .3f : .12f);
+  const float r = u * .32f;
   d->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), col(gray()), u * .11f);
   d->AddLine(ImVec2(c.x + r, c.y - r), ImVec2(c.x - r, c.y + r), col(gray()), u * .11f);
 
