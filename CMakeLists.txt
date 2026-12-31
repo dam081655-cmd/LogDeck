@@ -19,11 +19,22 @@ FetchContent_Declare(
   GIT_REPOSITORY https://github.com/lua/lua.git
   GIT_TAG v5.4.8)
 FetchContent_MakeAvailable(lua)
+FetchContent_Declare(
+  imgui
+  GIT_REPOSITORY https://github.com/ocornut/imgui.git
+  GIT_TAG v1.91.9b)
+FetchContent_MakeAvailable(imgui)
+set(IMGUI_SOURCES
+  ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp
+  ${imgui_SOURCE_DIR}/imgui_tables.cpp ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+  ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp)
 file(GLOB LUA_SOURCES ${lua_SOURCE_DIR}/*.c)
 list(FILTER LUA_SOURCES EXCLUDE REGEX "/(lua|luac|onelua|ltests)\\.c$")
 
-add_library(logdeck SHARED src/LogDeckMod.cpp ${LUA_SOURCES})
-target_include_directories(logdeck PRIVATE ${lua_SOURCE_DIR})
+add_library(logdeck SHARED src/LogDeckMod.cpp ${LUA_SOURCES} ${IMGUI_SOURCES})
+target_include_directories(logdeck PRIVATE ${lua_SOURCE_DIR}
+  ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_link_libraries(logdeck PRIVATE EGL GLESv3 dl)
 target_link_libraries(logdeck PRIVATE preloader log)
 target_link_options(logdeck PRIVATE -Wl,-z,max-page-size=16384)
 

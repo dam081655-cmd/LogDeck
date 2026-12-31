@@ -1,4 +1,7 @@
 // LogDeck: lihat logcat proses Minecraft di layar + jalankan script Lua.
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <dlfcn.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -13,8 +16,12 @@
 #include <thread>
 #include <vector>
 
+#include "imgui.h"
+#include "imgui_impl_opengl3.h"
+#include "pl/Input.hpp"
 #include "pl/Mod.hpp"
 #include "pl/ModMenu.hpp"
+#include "pl/memory/Hook.hpp"
 
 extern "C" {
 #include "lauxlib.h"
@@ -32,12 +39,13 @@ constexpr const char *kId = "logdeck";
 std::mutex gMutex;
 std::condition_variable gWake;
 struct Settings {
-  bool enabled = true, show = true, pause = false;
-  int lines = 14, size = 28;
+  bool enabled = true, pause = false;
   std::string level = "V", filter, code;
 } gSet;
 std::deque<std::string> gJobs; // run, file, clear, save, reset
 bool gQuit = false;
+bool gWantText = false;                  // GUI butuh keyboard
+std::deque<std::string> gViewLog, gViewOut; // salinan untuk GUI
 
 // Hanya disentuh thread worker.
 std::deque<std::string> gLog, gOut;
@@ -177,43 +185,9 @@ void save() {
   out("gagal menyimpan log");
 }
 
-std::string clip(const std::string &text) {
-  size_t n = 110;
-  if (text.size() <= n) return text;
-  while (n > 0 && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80) --n; // jaga UTF-8
-  return text.substr(0, n) + "...";
-}
-
-void draw(const Settings &s) {
-  std::vector<mm::DrawCommand> commands;
-  if (s.show) {
-    float y = s.size * 5.0f;
-    auto add = [&](const std::string &text, uint32_t color) {
-      mm::DrawCommand c;
-      c.type = mm::DrawCommandType::Text;
-      c.x = s.size * 2.0f;
-      c.y = y;
-      c.size = static_cast<float>(s.size);
-      c.color = color;
-      c.text = clip(text);
-      commands.push_back(c);
-      y += s.size * 1.2f;
-    };
-    const size_t count = static_cast<size_t>(s.lines);
-    for (size_t i = gLog.size() > count ? gLog.size() - count : 0; i < gLog.size(); ++i) {
-      const char level = gLog[i][0];
-      add(gLog[i], level == 'E' || level == 'F' ? 0xFFFF5555
-                   : level == 'W'               ? 0xFFFFDD55
-                                                : 0xFFFFFFFF);
-    }
-    for (size_t i = gOut.size() > 8 ? gOut.size() - 8 : 0; i < gOut.size(); ++i)
-      add("[lua] " + gOut[i], 0xFF55FF88);
-  }
-  mm::submitDrawCommands(kId, commands);
-}
-
 void worker() {
   resetLua();
+  bool keyboard = false;
   std::unique_lock<std::mutex> lock(gMutex);
   while (!gQuit) {
     const Settings s = gSet;
@@ -235,69 +209,256 @@ void worker() {
     }
     if (s.enabled) {
       if (!s.pause) readLog(s);
-      draw(s);
     }
     lock.lock();
-    gWake.wait_for(lock, std::chrono::seconds(1), [] { return gQuit || !gJobs.empty(); });
+    gViewLog = gLog;
+    gViewOut = gOut;
+    if (keyboard != gWantText) {
+      keyboard = gWantText;
+      lock.unlock();
+      keyboard ? pl::input::showKeyboard() : pl::input::hideKeyboard();
+      lock.lock();
+    }
+    gWake.wait_for(lock, std::chrono::seconds(1),
+                   [&] { return gQuit || !gJobs.empty() || keyboard != gWantText; });
   }
   lock.unlock();
   if (gLua) lua_close(gLua);
   gLua = nullptr;
 }
 
-void onConfig(std::string_view, std::string_view key, std::string_view value) {
+// ---------- ClickGUI (ImGui) ----------
+struct Input {
+  int type; // 0 sentuhan, 1 teks, 2 tombol
+  float x = 0, y = 0;
+  bool down = false;
+  unsigned int ch = 0;
+  std::string text;
+};
+std::deque<Input> gInput;   // dijaga gMutex
+std::vector<ImVec4> gRects; // area jendela, dijaga gMutex
+int gPointer = -1;          // jari yang sedang dipakai GUI
+EGLContext gContext = EGL_NO_CONTEXT;
+EGLBoolean (*gSwap)(EGLDisplay, EGLSurface) = nullptr;
+pl::memory::HookHandle gSwapHook;
+bool gOpen = false;
+char gCode[4096] = "print('halo')";
+char gFilter[100] = "";
+int gLevel = 0;
+
+bool onTouch(const pl::input::TouchEvent &e) {
   std::lock_guard<std::mutex> lock(gMutex);
-  const std::string v(value);
-  const bool on = v == "true" || v == "1";
-  if (key == "show") gSet.show = on;
-  else if (key == "pause") gSet.pause = on;
-  else if (key == "lines") gSet.lines = std::clamp(std::atoi(v.c_str()), 3, 30);
-  else if (key == "size") gSet.size = std::clamp(std::atoi(v.c_str()), 14, 48);
-  else if (key == "level" && !v.empty()) gSet.level = v;
-  else if (key == "filter") gSet.filter = v;
-  else if (key == "code") gSet.code = v;
-  else gJobs.emplace_back(key); // tombol
+  if (!gSet.enabled) return false;
+  if (gPointer < 0 && (e.action == 0 || e.action == 5)) {
+    for (const auto &r : gRects)
+      if (e.x >= r.x && e.y >= r.y && e.x <= r.z && e.y <= r.w) gPointer = e.pointerId;
+    if (gPointer != e.pointerId) return false; // di luar GUI: teruskan ke game
+    gInput.push_back({0, e.x, e.y, true});
+    return true;
+  }
+  if (e.pointerId != gPointer) return false;
+  const bool up = e.action == 1 || e.action == 3 || e.action == 6;
+  gInput.push_back({0, e.x, e.y, !up});
+  if (up) gPointer = -1;
+  return true;
+}
+
+bool onText(const pl::input::TextInputEvent &e) {
+  std::lock_guard<std::mutex> lock(gMutex);
+  if (!gSet.enabled || !gWantText) return false;
+  gInput.push_back({1, 0, 0, false, 0, e.text});
+  return true;
+}
+
+bool onKey(const pl::input::KeyEvent &e) {
+  std::lock_guard<std::mutex> lock(gMutex);
+  if (!gSet.enabled || !gWantText) return false;
+  if (e.isKeyDown) gInput.push_back({2, static_cast<float>(e.keyCode), 0, false, e.unicodeChar, {}});
+  return true;
+}
+
+void feedInput(ImGuiIO &io) {
+  std::deque<Input> events;
+  {
+    std::lock_guard<std::mutex> lock(gMutex);
+    events.swap(gInput);
+  }
+  for (const auto &e : events) {
+    if (e.type == 0) {
+      io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+      io.AddMousePosEvent(e.x, e.y);
+      io.AddMouseButtonEvent(0, e.down);
+    } else if (e.type == 1) {
+      io.AddInputCharactersUTF8(e.text.c_str());
+    } else {
+      // kode tombol Android: 67 hapus, 66 enter
+      const int code = static_cast<int>(e.x);
+      const ImGuiKey key = code == 67   ? ImGuiKey_Backspace
+                           : code == 66 ? ImGuiKey_Enter
+                                        : ImGuiKey_None;
+      if (key != ImGuiKey_None) {
+        io.AddKeyEvent(key, true);
+        io.AddKeyEvent(key, false);
+      } else if (e.ch) {
+        io.AddInputCharacter(e.ch);
+      }
+    }
+  }
+}
+
+void dragScroll() {
+  if (ImGui::IsWindowHovered() && ImGui::IsMouseDragging(0))
+    ImGui::SetScrollY(ImGui::GetScrollY() - ImGui::GetIO().MouseDelta.y);
+}
+
+void addRect(std::vector<ImVec4> &rects) {
+  const ImVec2 p = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+  rects.emplace_back(p.x, p.y, p.x + size.x, p.y + size.y);
+}
+
+// dipanggil saat gMutex terkunci
+void job(const char *name) {
+  gSet.code = gCode;
+  gJobs.emplace_back(name);
   gWake.notify_one();
 }
 
-void buildMenu() {
-  using Type = mm::ConfigControlTypeV2;
-  mm::ConfigSchemaBuilder schema;
-  schema.category("log", "Log").category("script", "Script").defaultCategory("log");
-  auto add = [&](const char *category, const char *key, const char *title, Type type,
-                 const char *value = "", const char *min = "", const char *max = "") {
-    mm::ConfigNodeV2 node;
-    node.id = node.key = key;
-    node.category = category;
-    node.title = title;
-    node.type = type;
-    node.defaultValue = value;
-    node.minValue = min;
-    node.maxValue = max;
-    if (type == Type::SliderInt) node.step = "1";
-    if (type == Type::Text) node.maxLength = 100;
-    if (type == Type::MultilineText) node.maxLength = 2000;
-    if (type == Type::Choice)
-      for (const char *level : {"V", "D", "I", "W", "E"}) {
-        mm::ConfigOptionV2 option;
-        option.value = option.label = level;
-        node.options.push_back(option);
+void logTab(float w) {
+  ImGui::Checkbox("Pause", &gSet.pause);
+  ImGui::SameLine();
+  if (ImGui::Button("Bersihkan")) job("clear");
+  ImGui::SameLine();
+  if (ImGui::Button("Simpan")) job("save");
+  ImGui::SetNextItemWidth(w * 0.1f);
+  if (ImGui::Combo("Level", &gLevel, "V\0D\0I\0W\0E\0")) gSet.level = std::string(1, "VDIWE"[gLevel]);
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(w * 0.22f);
+  if (ImGui::InputText("Cari", gFilter, sizeof(gFilter))) gSet.filter = gFilter;
+  ImGui::BeginChild("isi");
+  const bool bottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 5.0f;
+  for (const auto &line : gViewLog) {
+    const char level = line[0];
+    const ImVec4 color = level == 'E' || level == 'F' ? ImVec4(1, .35f, .35f, 1)
+                         : level == 'W'               ? ImVec4(1, .85f, .35f, 1)
+                                                      : ImVec4(1, 1, 1, 1);
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::TextWrapped("%s", line.c_str());
+    ImGui::PopStyleColor();
+  }
+  dragScroll();
+  if (bottom && !ImGui::IsMouseDown(0)) ImGui::SetScrollHereY(1.0f);
+  ImGui::EndChild();
+}
+
+void scriptTab(float h) {
+  ImGui::InputTextMultiline("##kode", gCode, sizeof(gCode), ImVec2(-1, h * 0.25f));
+  if (ImGui::Button("Run")) job("run");
+  ImGui::SameLine();
+  if (ImGui::Button("Run script.lua")) job("file");
+  ImGui::SameLine();
+  if (ImGui::Button("Reset Lua")) job("reset");
+  ImGui::BeginChild("hasil");
+  for (const auto &line : gViewOut) ImGui::TextWrapped("%s", line.c_str());
+  dragScroll();
+  ImGui::EndChild();
+}
+
+void buildUi(float w, float h) {
+  std::vector<ImVec4> rects;
+  ImGui::SetNextWindowPos(ImVec2(w * 0.02f, h * 0.3f), ImGuiCond_FirstUseEver);
+  ImGui::Begin("##tombol", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize);
+  if (ImGui::Button(gOpen ? "TUTUP" : "LOG", ImVec2(h * 0.14f, h * 0.09f))) gOpen = !gOpen;
+  addRect(rects);
+  ImGui::End();
+
+  const bool shown = gOpen;
+  if (shown) {
+    ImGui::SetNextWindowPos(ImVec2(w * 0.18f, h * 0.05f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(w * 0.64f, h * 0.8f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("LogDeck", &gOpen, ImGuiWindowFlags_NoCollapse);
+    addRect(rects);
+    std::lock_guard<std::mutex> lock(gMutex);
+    if (ImGui::BeginTabBar("tabs")) {
+      if (ImGui::BeginTabItem("Log")) {
+        logTab(w);
+        ImGui::EndTabItem();
       }
-    schema.node(node);
-  };
-  add("log", "show", "Tampilkan di layar", Type::Toggle, "true");
-  add("log", "pause", "Pause", Type::Toggle, "false");
-  add("log", "level", "Level minimum", Type::Choice, "V");
-  add("log", "filter", "Cari teks", Type::Text);
-  add("log", "lines", "Jumlah baris", Type::SliderInt, "14", "3", "30");
-  add("log", "size", "Ukuran teks", Type::SliderInt, "28", "14", "48");
-  add("log", "clear", "Bersihkan", Type::Button);
-  add("log", "save", "Simpan ke file", Type::Button);
-  add("script", "code", "Kode Lua", Type::MultilineText, "print('halo')");
-  add("script", "run", "Run", Type::Button);
-  add("script", "file", "Run script.lua", Type::Button);
-  add("script", "reset", "Reset Lua", Type::Button);
-  mm::setConfigSchemaJson(kId, schema.toJson());
+      if (ImGui::BeginTabItem("Script")) {
+        scriptTab(h);
+        ImGui::EndTabItem();
+      }
+      ImGui::EndTabBar();
+    }
+  }
+  if (shown) ImGui::End();
+  std::lock_guard<std::mutex> lock(gMutex);
+  gRects = std::move(rects);
+  const bool want = ImGui::GetIO().WantTextInput;
+  if (want != gWantText) {
+    gWantText = want;
+    gWake.notify_one(); // worker yang membuka/menutup keyboard
+  }
+}
+
+void render(EGLDisplay display, EGLSurface surface) {
+  EGLint w = 0, h = 0;
+  eglQuerySurface(display, surface, EGL_WIDTH, &w);
+  eglQuerySurface(display, surface, EGL_HEIGHT, &h);
+  const EGLContext context = eglGetCurrentContext();
+  if (context == EGL_NO_CONTEXT || w < 200 || h < 200) return;
+  if (context != gContext) { // pertama kali, atau konteks GL diganti
+    ImGui::SetCurrentContext(ImGui::CreateContext());
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    ImFontConfig font;
+    font.SizePixels = h / 32.0f;
+    io.Fonts->AddFontDefault(&font);
+    ImGui::GetStyle().ScaleAllSizes(h / 400.0f);
+    ImGui_ImplOpenGL3_Init("#version 300 es");
+    gContext = context;
+  }
+  ImGuiIO &io = ImGui::GetIO();
+  io.DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
+  static Clock::time_point last = Clock::now();
+  const auto now = Clock::now();
+  io.DeltaTime = std::max(std::chrono::duration<float>(now - last).count(), 0.001f);
+  last = now;
+  feedInput(io);
+  ImGui_ImplOpenGL3_NewFrame();
+  ImGui::NewFrame();
+  buildUi(io.DisplaySize.x, io.DisplaySize.y);
+  ImGui::Render();
+  GLint framebuffer = 0;
+  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+  ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
+}
+
+EGLBoolean swapDetour(EGLDisplay display, EGLSurface surface) {
+  bool enabled;
+  {
+    std::lock_guard<std::mutex> lock(gMutex);
+    enabled = gSet.enabled;
+  }
+  if (enabled) render(display, surface);
+  return gSwap(display, surface);
+}
+
+bool installGui() {
+  void *egl = dlopen("libEGL.so", RTLD_NOW);
+  void *target = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
+  if (!target) return false;
+  gSwapHook = pl::memory::HookHandle(target, reinterpret_cast<void *>(swapDetour),
+                                     reinterpret_cast<void **>(&gSwap));
+  static bool registered = false; // tidak ada API untuk melepas callback
+  if (!registered) {
+    pl::input::registerTouchCallback(onTouch);
+    pl::input::registerTextInputCallback(onText);
+    pl::input::registerKeyCallback(onKey);
+    registered = true;
+  }
+  return gSwapHook.installed();
 }
 
 class LogDeckMod {
@@ -310,25 +471,23 @@ public:
   }
 
   bool enable() {
-    gSet = Settings{};
-    gSet.code = "print('halo')";
     gQuit = false;
+    if (!installGui()) return false;
     const bool ok = mm::ModuleBuilder(kId, "LogDeck")
-                        .description("Log game + run Lua")
+                        .description("Tombol LOG melayang: log game + Lua")
                         .defaultEnabled(true)
                         .onToggle([](std::string_view, bool enabled) {
                           std::lock_guard<std::mutex> lock(gMutex);
                           gSet.enabled = enabled;
                         })
-                        .onConfigChanged(onConfig)
                         .registerModule();
     if (!ok) return false;
-    buildMenu();
     mThread = std::thread(worker);
     return true;
   }
 
   bool disable() {
+    gSwapHook.reset();
     {
       std::lock_guard<std::mutex> lock(gMutex);
       gQuit = true;
