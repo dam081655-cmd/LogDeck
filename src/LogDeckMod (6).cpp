@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -186,7 +187,7 @@ bool fromPlugin(const std::string &entry, char level) {
 void readLog(const Settings &s) {
   char cmd[96];
   // tanpa --pid: proses lain milik aplikasi ini (dan sesi sebelum crash) ikut terbaca
-  std::snprintf(cmd, sizeof(cmd), "logcat -d -v epoch -t 4000 2>&1");
+  std::snprintf(cmd, sizeof(cmd), "logcat -d -v epoch 2>&1");
   FILE *pipe = popen(cmd, "r");
   if (!pipe) {
     gStatus = "cannot run logcat";
@@ -666,8 +667,8 @@ ImVec4 hsv(const float *v) {
 }
 
 // Permukaan kartu: padat, atau kaca tipis dengan kilau di tepi.
-// lebar, tinggi, skala panel; gDraft = nilai saat slider masih digeser
-float gSize[3] = {.68f, .9f, 1}, gDraft[3] = {.68f, .9f, 1};
+// lebar, tinggi, skala panel
+float gSize[3] = {.68f, .9f, 1};
 bool gSliding = false, gNested = false;
 struct Anim {
   float t = 0, speed = 0, over = 0, overV = 0, grow = 0, growV = 0, hold = 0;
@@ -676,8 +677,19 @@ struct Anim {
 std::unordered_map<ImGuiID, Anim> gAnim; // hanya thread render
 
 void surface(ImDrawList *d, ImVec2 p, ImVec2 q, float rounding) {
-  d->AddRectFilled(p, q, glassOn() || gNested ? col(theme().text, .08f) : col(theme().card), rounding);
+  if (gNested) return;
+  d->AddRectFilled(p, q, glassOn() ? col(theme().text, .08f) : col(theme().card), rounding);
   if (glassOn()) d->AddRect(p, q, col(theme().text, .18f), rounding, 0, 1.5f);
+}
+
+void frost(ImDrawList *d, ImVec2 p, ImVec2 q, float r, ImVec4 tint, float alpha) {
+  if (!glassOn()) {
+    d->AddRectFilled(p, q, col(tint, alpha < .5f ? alpha : 1), r);
+    return;
+  }
+  d->AddRectFilled(p, q, col(tint, alpha), r);
+  d->AddRectFilled(p, ImVec2(q.x, (p.y + q.y) / 2), col(ImVec4(1, 1, 1, 1), .07f), r, ImDrawFlags_RoundCornersTop);
+  d->AddRect(p, q, col(theme().text, .32f), r, 0, 1.5f);
 }
 
 void applyTheme() {
@@ -714,8 +726,9 @@ void saveTheme() {
 
 // Logo: ikon aplikasi dengan tiga baris "log" yang bergerak.
 void drawLogo(ImDrawList *d, ImVec2 p, float s) {
-  const ImU32 back = col(theme().accent), ink = col(inkOn(theme().accent));
-  d->AddRectFilled(p, ImVec2(p.x + s, p.y + s), back, s * 0.24f);
+  const ImU32 back = col(theme().accent), ink = col(glassOn() ? theme().text : inkOn(theme().accent));
+  if (glassOn()) frost(d, p, ImVec2(p.x + s, p.y + s), s * .24f, theme().accent, .2f);
+  else d->AddRectFilled(p, ImVec2(p.x + s, p.y + s), back, s * 0.24f);
   const float time = static_cast<float>(ImGui::GetTime());
   for (int i = 0; i < 3; ++i) {
     const float y = p.y + s * (0.30f + 0.20f * i);
@@ -769,7 +782,7 @@ bool pill(const char *label, float width, int kind) {
   const ImVec4 &accent = theme().accent;
   ImDrawList *d = ImGui::GetWindowDrawList();
   if (kind < 2)
-    d->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), col(accent, (kind ? .18f : 1) * dim), size.y / 2);
+    frost(d, p, ImVec2(p.x + size.x, p.y + size.y), size.y / 2, accent, (kind ? .18f : .8f) * dim);
   centerText(d, p, size, col(kind ? accent : inkOn(accent), dim), label);
   return pressed;
 }
@@ -792,7 +805,7 @@ bool toggle(const char *id, bool on) {
   approach(a.t, on ? 1.0f : 0.0f);
   const float g = bounce(a.grow, a.growV, ImGui::IsItemActive() || a.hold > 0 ? 1.0f : 0.0f);
   ImDrawList *d = ImGui::GetWindowDrawList();
-  d->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), col(mix(fill(), theme().accent, a.t)), size.y / 2);
+  frost(d, p, ImVec2(p.x + size.x, p.y + size.y), size.y / 2, mix(theme().text, theme().accent, a.t), .2f + .6f * a.t);
   const float r = size.y / 2 - 3, big = r * (1 + .28f * g), wide = r * .5f * g;
   const float x = p.x + size.y / 2 + (size.x - size.y) * a.t - (a.t * 2 - 1) * wide, y = p.y + size.y / 2;
   d->AddRectFilled(ImVec2(x - big - wide, y - big), ImVec2(x + big + wide, y + big),
@@ -805,10 +818,11 @@ bool segmented(const char *const *names, int count, int &current, Spring &thumb,
   const ImVec2 p = ImGui::GetCursorScreenPos();
   const float height = unit() * 1.8f, part = width / count;
   bool changed = false;
+  ImGui::PushID(names);
   ImDrawList *d = ImGui::GetWindowDrawList();
-  surface(d, p, ImVec2(p.x + width, p.y + height), unit() * .55f);
+  d->AddRectFilled(p, ImVec2(p.x + width, p.y + height), col(theme().text, .08f), unit() * .55f);
   const float x = p.x + thumb.to(static_cast<float>(current)) * part;
-  d->AddRectFilled(ImVec2(x + 3, p.y + 3), ImVec2(x + part - 3, p.y + height - 3), glassOn() ? col(theme().text, .2f) : col(fill()), unit() * .45f);
+  frost(d, ImVec2(x + 3, p.y + 3), ImVec2(x + part - 3, p.y + height - 3), unit() * .45f, theme().text, .2f);
   for (int i = 0; i < count; ++i) {
     ImGui::SetCursorScreenPos(ImVec2(p.x + part * i, p.y));
     if (tap(names[i], ImVec2(part, height))) current = i, changed = true;
@@ -816,6 +830,7 @@ bool segmented(const char *const *names, int count, int &current, Spring &thumb,
   }
   ImGui::SetCursorScreenPos(p);
   ImGui::Dummy(ImVec2(width, height));
+  ImGui::PopID();
   return changed;
 }
 
@@ -835,43 +850,50 @@ void endCard() {
   Anim &a = gAnim[ImGui::GetID("bar")];
   const float u = unit(), max = ImGui::GetScrollMaxY(), dt = ImMin(io.DeltaTime, 1.0f / 30);
   const ImVec2 p = ImGui::GetWindowPos(), s = ImGui::GetWindowSize();
-  const float pad = u * .5f, track = s.y - pad * 2;
-  const float bar = ImMin(ImMax(track * s.y / (s.y + max), u * 1.5f), track);
+  const float pad = u * .9f, track = ImMax(s.y - pad * 2, u);
+  const float bar = ImMin(ImMax(track * s.y / (s.y + max), u * 2), track);
   if (ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
-    a.held = true, a.speed = 0, a.grab = max > 0 && io.MousePos.x > p.x + s.x - u * 1.1f;
+    a.held = true, a.speed = 0, a.grab = max > 0 && io.MousePos.x > p.x + s.x - u * 1.3f;
   if (!io.MouseDown[0] || gSliding) a.held = a.grab = false;
   float move = 0;
   if (a.grab) {
     move = io.MouseDelta.y * max / ImMax(track - bar, 1.0f);
   } else if (a.held) {
-    if (ImGui::IsMouseDragging(0)) move = -io.MouseDelta.y, a.speed = ImLerp(a.speed, move / io.DeltaTime, .5f);
+    if (ImGui::IsMouseDragging(0)) move = -io.MouseDelta.y, a.speed = ImLerp(a.speed, move / io.DeltaTime, .4f);
   } else if (ImFabs(a.speed) > 8) {
     move = a.speed * dt;
-    a.speed *= 1 - 4 * dt;
+    a.speed *= std::exp(-3.5f * dt);
   } else {
     a.speed = 0;
   }
+  // scroll = posisi frame ini, supaya batang tidak tertinggal satu frame dari jari
+  float scroll = ImGui::GetScrollY();
   if (move != 0) {
-    const float next = ImGui::GetScrollY() + move, inside = ImClamp(next, 0.0f, max);
-    ImGui::SetScrollY(inside);
-    if (max > 0 && next != inside) {
-      a.over = ImClamp(a.over + next - inside, -track, track);
+    const float next = scroll + move;
+    scroll = ImClamp(next, 0.0f, max);
+    ImGui::SetScrollY(scroll);
+    if (max > 0 && next != scroll) {
+      const float push = a.grab ? io.MouseDelta.y : move;
+      a.over = ImClamp(a.over + push, -track, track);
       if (!a.held) a.speed = 0;
+    } else if (a.held) {
+      a.over *= std::exp(-18 * dt);
     }
   }
-  if (a.held) a.overV = 0;
-  else bounce(a.over, a.overV, 0);
-  const float g = ImClamp(bounce(a.grow, a.growV, a.grab ? 1.0f : 0.0f), 0.0f, 1.2f);
+  if (!a.held) a.over *= std::exp(-11 * dt);
+  a.grow += ((a.grab ? 1.0f : 0.0f) - a.grow) * (1 - std::exp(-16 * dt));
   if (max > 0) {
-    const float len = ImMax(bar - ImFabs(a.over) * .6f, u * .6f);
-    float y = p.y + pad + (track - len) * ImClamp(ImGui::GetScrollY() / max, 0.0f, 1.0f);
-    if (a.over > 1) y = p.y + pad + track - len;
-    if (a.over < -1) y = p.y + pad;
-    const float wide = u * (.14f + .32f * g), right = p.x + s.x - u * .12f;
+    const float wide = u * (.16f + .3f * a.grow), room = bar * .55f;
+    const float squeeze = room * (1 - 1 / (ImFabs(a.over) / room + 1)); // karet: makin ditarik makin berat
+    const float len = ImMax(bar - squeeze, wide * 2);
+    float y = p.y + pad + (track - len) * ImClamp(scroll / max, 0.0f, 1.0f);
+    if (a.over > .5f) y = p.y + pad + track - len;
+    if (a.over < -.5f) y = p.y + pad;
+    const float right = p.x + s.x - u * .2f;
     ImDrawList *d = ImGui::GetWindowDrawList();
     d->PushClipRect(p, ImVec2(p.x + s.x, p.y + s.y), false);
     d->AddRectFilled(ImVec2(right - wide, y), ImVec2(right, y + len),
-                     col(mix(gray(), theme().accent, ImMin(g, 1.0f)), .6f + .3f * ImMin(g, 1.0f)), wide / 2);
+                     col(mix(gray(), theme().accent, a.grow), .55f + .35f * a.grow), wide / 2);
     d->PopClipRect();
   }
   ImGui::EndChild();
@@ -935,24 +957,132 @@ void logPage() {
   if (pill("Save", u * 4, 1)) job("save");
 }
 
+// Ikon halaman Script. t: 0..1 sejak dipencet (1 = diam). 0 play, 1 file, 2 reset, 3 sampah, 4 kode, 5 terminal
+void scriptIcon(ImDrawList *d, int icon, ImVec2 c, float s, ImU32 ink, float t) {
+  const float wave = ImSin(t * IM_PI), w = s * .12f;
+  const auto at = [&](float x, float y) { return ImVec2(c.x + x * s, c.y + y * s); };
+  if (icon == 0) {
+    d->AddTriangleFilled(at(-.25f + wave * .3f, -.38f), at(.4f + wave * .3f, 0), at(-.25f + wave * .3f, .38f), ink);
+  } else if (icon == 1) {
+    const float up = -wave * .25f;
+    d->AddRect(at(-.3f, -.42f + up), at(.3f, .42f + up), ink, s * .1f, 0, w);
+    for (int i = -1; i <= 1; ++i) d->AddLine(at(-.14f, i * .18f + up), at(.14f, i * .18f + up), ink, w * .8f);
+  } else if (icon == 2) {
+    const float turn = t * IM_PI * 2, end = turn + IM_PI * 1.55f;
+    d->PathArcTo(c, s * .34f, turn, end, 20);
+    d->PathStroke(ink, 0, w);
+    d->AddCircleFilled(ImVec2(c.x + ImCos(end) * s * .34f, c.y + ImSin(end) * s * .34f), w * 1.3f, ink);
+  } else if (icon == 3) {
+    const float lift = wave * .22f;
+    d->AddRect(at(-.27f, -.18f), at(.27f, .42f), ink, s * .08f, 0, w);
+    d->AddLine(at(-.38f, -.28f - lift), at(.38f, -.28f - lift * 1.8f), ink, w);
+    d->AddLine(at(-.12f, -.4f - lift * 1.2f), at(.12f, -.4f - lift * 1.6f), ink, w);
+  } else if (icon == 4) {
+    const float out = wave * .14f;
+    const ImVec2 left[] = {at(-.2f - out, -.26f), at(-.45f - out, 0), at(-.2f - out, .26f)};
+    const ImVec2 right[] = {at(.2f + out, -.26f), at(.45f + out, 0), at(.2f + out, .26f)};
+    d->AddPolyline(left, 3, ink, 0, w);
+    d->AddPolyline(right, 3, ink, 0, w);
+    d->AddLine(at(.08f, -.32f), at(-.08f, .32f), ink, w);
+  } else {
+    const ImVec2 arrow[] = {at(-.38f, -.28f), at(-.08f, 0), at(-.38f, .28f)};
+    d->AddPolyline(arrow, 3, ink, 0, w);
+    if (ImFmod(static_cast<float>(ImGui::GetTime()), 1.0f) < .55f) d->AddLine(at(.04f, .28f), at(.4f, .28f), ink, w);
+  }
+}
+
+bool scriptButton(const char *label, float width, int icon, bool filled) {
+  const float u = unit();
+  const ImVec2 p = ImGui::GetCursorScreenPos(), size(width, u * 2.1f), q(p.x + size.x, p.y + size.y);
+  const bool pressed = tap(label, size);
+  Anim &a = gAnim[ImGui::GetItemID()];
+  if (!a.init) a.t = 1, a.init = true;
+  if (pressed) a.t = 0;
+  a.t = ImMin(a.t + ImGui::GetIO().DeltaTime / .55f, 1.0f);
+  const float shrink = u * .12f * bounce(a.grow, a.growV, ImGui::IsItemActive() ? 1.0f : 0.0f);
+  const ImVec4 &accent = theme().accent;
+  ImDrawList *d = ImGui::GetWindowDrawList();
+  frost(d, ImVec2(p.x + shrink, p.y + shrink), ImVec2(q.x - shrink, q.y - shrink), size.y / 2 - shrink, accent,
+        filled ? .8f : .18f);
+  const float ring = a.t * u * .35f; // riak setelah dipencet
+  if (a.t < 1)
+    d->AddRect(ImVec2(p.x - ring, p.y - ring), ImVec2(q.x + ring, q.y + ring), col(accent, 1 - a.t), size.y / 2 + ring, 0, 2);
+  const ImU32 ink = col(filled ? inkOn(accent) : theme().text);
+  const float start = p.x + (width - ImGui::CalcTextSize(label).x - u * 1.4f) / 2;
+  scriptIcon(d, icon, ImVec2(start + u * .45f, p.y + size.y / 2), u, ink, a.t);
+  d->AddText(ImVec2(start + u * 1.4f, p.y + (size.y - u) / 2), ink, label);
+  return pressed;
+}
+
+void heading(const char *text, int icon, float t) {
+  const float u = unit();
+  const ImVec2 p = ImGui::GetCursorScreenPos();
+  scriptIcon(ImGui::GetWindowDrawList(), icon, ImVec2(p.x + u * .55f, p.y + u * .5f), u, col(theme().accent), t);
+  ImGui::SetCursorPosX(ImGui::GetCursorPosX() + u * 1.5f);
+  ImGui::TextDisabled("%s", text);
+}
+
 void scriptPage() {
-  const float u = unit(), width = ImGui::GetContentRegionAvail().x;
-  ImGui::TextDisabled("Lua code");
+  const float u = unit(), width = ImGui::GetContentRegionAvail().x, dt = ImGui::GetIO().DeltaTime;
+  static float ran = 1, appear = 1;
+  static std::string seen;
+  ran = ImMin(ran + dt / .55f, 1.0f);
+  heading("Lua code", 4, ran);
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(u * .7f, u * .6f));
   ImGui::InputTextMultiline("##code", gCode, sizeof(gCode), ImVec2(width, ImMax(ImGui::GetContentRegionAvail().y * .36f, u * 4)));
   ImGui::PopStyleVar();
-  if (pill("Run", u * 5.5f, 0)) job("run");
+  if (scriptButton("Run", u * 5, 0, true)) job("run"), ran = 0, seen.clear();
   ImGui::SameLine();
-  if (pill("Run file", u * 5.5f, 1)) job("file");
-  if (width > u * 23) ImGui::SameLine(width - u * 11.4f);
-  if (pill("Reset Lua", u * 5, 2)) job("reset");
+  if (scriptButton("Run file", u * 6.4f, 1, false)) job("file"), ran = 0, seen.clear();
+  if (width > u * 27) ImGui::SameLine(width - u * 15);
+  if (scriptButton("Reset Lua", u * 6.8f, 2, false)) job("reset");
   ImGui::SameLine();
-  if (pill("Clear output", u * 6, 2)) job("clearout");
-  ImGui::TextDisabled("Output");
+  if (scriptButton("Clear output", u * 7.8f, 3, false)) job("clearout");
+  heading("Output", 5, 1);
   beginCard("output", ImVec2(width, ImMax(ImGui::GetContentRegionAvail().y, u * 6)));
   if (gViewOut.empty()) ImGui::TextDisabled("Press Run to see results here.");
-  for (const auto &line : gViewOut) ImGui::TextWrapped("%s", line.c_str());
+  const std::string newest = gViewOut.empty() ? "" : std::to_string(gViewOut.size()) + gViewOut.back();
+  const bool fresh = newest != seen;
+  if (fresh) seen = newest, appear = 0;
+  appear = ImMin(appear + dt / .35f, 1.0f);
+  const float ease = 1 - (1 - appear) * (1 - appear) * (1 - appear);
+  for (size_t i = 0; i < gViewOut.size(); ++i) {
+    const std::string &line = gViewOut[i];
+    const bool error = line.rfind("error:", 0) == 0, last = i + 1 == gViewOut.size();
+    const float show = last ? ease : 1;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList *d = ImGui::GetWindowDrawList();
+    const ImVec2 c(p.x + u * .5f, p.y + u * .5f);
+    if (error) {
+      d->AddCircleFilled(c, u * .42f * show, col(rgb(0xFF453A)));
+      d->AddLine(ImVec2(c.x, c.y - u * .2f), ImVec2(c.x, c.y + u * .05f), col(ImVec4(1, 1, 1, 1)), u * .1f);
+      d->AddCircleFilled(ImVec2(c.x, c.y + u * .2f), u * .06f, col(ImVec4(1, 1, 1, 1)));
+    } else {
+      d->AddCircleFilled(c, u * .16f * show, col(theme().accent));
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p.x + u * 1.4f + (1 - show) * u * 2, p.y));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * show);
+    ImGui::TextWrapped("%s", line.c_str());
+    ImGui::PopStyleVar();
+  }
+  if (fresh) ImGui::SetScrollHereY(1.0f);
   endCard();
+}
+
+// Knob slider: mengembang, melar mengikuti gerak jari, lalu jadi lensa bening.
+void knob(ImDrawList *d, ImVec2 c, ImVec4 color) {
+  Anim &a = gAnim[ImGui::GetItemID()];
+  const bool active = ImGui::IsItemActive();
+  const float u = unit(), g = bounce(a.grow, a.growV, active ? 1.0f : 0.0f);
+  const float pull = active ? ImMin(ImFabs(ImGui::GetIO().MouseDelta.x) * .5f, u * .5f) : 0;
+  a.speed += (pull - a.speed) * (1 - std::exp(-14 * ImGui::GetIO().DeltaTime));
+  const float r = u * .62f * (1 + .32f * g), half = r + u * .25f * g + a.speed, tall = r - a.speed * .2f;
+  const float see = ImClamp(g, 0.0f, 1.0f);
+  const ImVec2 p(c.x - half, c.y - tall), q(c.x + half, c.y + tall);
+  d->AddRectFilled(ImVec2(p.x, p.y + 4), ImVec2(q.x, q.y + 4), col(ImVec4(0, 0, 0, 1), .22f), tall);
+  d->AddRectFilled(p, q, col(ImVec4(1, 1, 1, 1), 1 - .72f * see), tall);
+  d->AddRect(p, q, col(ImVec4(1, 1, 1, 1), .5f + .5f * see), tall, 0, 2);
+  d->AddCircleFilled(c, u * .34f * (1 - .3f * see), col(color));
 }
 
 // Slider warna: ubah satu komponen HSV, latarnya gradasi hasil tiap nilai.
@@ -985,10 +1115,7 @@ void colorSlider(const char *name, float *color, int part) {
     d->AddRectFilledMultiColor(ImVec2(p.x + width * i / 6, mid - h / 2), ImVec2(p.x + width * (i + 1) / 6, mid + h / 2),
                                left, right, right, left);
   }
-  const ImVec2 knob(p.x + width * color[part], mid);
-  d->AddCircleFilled(knob, u * .7f, col(ImVec4(1, 1, 1, 1)));
-  d->AddCircle(knob, u * .7f, col(ImVec4(0, 0, 0, .45f)), 0, 2);
-  d->AddCircleFilled(knob, u * .42f, col(hsv(color)));
+  knob(d, ImVec2(p.x + width * color[part], mid), hsv(color));
 }
 
 void glassRow(float width) {
@@ -1014,8 +1141,7 @@ void glassRow(float width) {
     if (ImGui::IsItemDeactivated()) saveTheme();
     d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide, mid + 4), col(theme().text, .2f), 4);
     d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide * gClarity, mid + 4), col(theme().accent), 4);
-    d->AddCircleFilled(ImVec2(x + wide * gClarity, mid), u * .6f, col(ImVec4(1, 1, 1, 1)));
-    d->AddCircle(ImVec2(x + wide * gClarity, mid), u * .6f, col(ImVec4(0, 0, 0, .4f)), 0, 1.5f);
+    knob(d, ImVec2(x + wide * gClarity, mid), theme().accent);
   }
   ImGui::SetCursorScreenPos(p);
   ImGui::Dummy(ImVec2(width, height));
@@ -1067,31 +1193,43 @@ void saveSize() {
   }
 }
 
+bool gEdit = false;
+
 void settingsPage() {
-  const float u = unit(), width = ImGui::GetContentRegionAvail().x - u * 1.6f;
-  const char *names[] = {"Panel width", "Panel height", "UI size"};
-  const float low[] = {.55f, .6f, .8f}, high[] = {.95f, 1, 1.2f};
-  for (int i = 0; i < 3; ++i) {
-    ImGui::SetCursorPosX(u * 1.5f);
-    ImGui::BeginGroup();
-    ImGui::TextDisabled("%s  %d%%", names[i], static_cast<int>(gDraft[i] * 100 + .5f));
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::InvisibleButton(names[i], ImVec2(width, u * 2));
+  const float u = unit();
+  ImGui::TextDisabled("Panel size");
+  if (pill("Edit panel", u * 8, 0)) gEdit = true;
+  ImGui::Dummy(ImVec2(0, u * .5f));
+  ImGui::TextDisabled("UI size  %d%%", static_cast<int>(gSize[2] * 100 + .5f));
+  if (pill("-", u * 4, 1)) gSize[2] = ImMax(gSize[2] - .05f, .8f), saveSize();
+  ImGui::SameLine();
+  if (pill("+", u * 4, 1)) gSize[2] = ImMin(gSize[2] + .05f, 1.2f), saveSize();
+}
+
+// Mode edit: tarik pegangan untuk mengubah bentuk panel.
+void editPanel(ImVec2 p, ImVec2 size, float side, float head, float w, float h) {
+  const float u = unit();
+  ImDrawList *d = ImGui::GetWindowDrawList();
+  d->AddRect(ImVec2(p.x + 3, p.y + 3), ImVec2(p.x + size.x - 3, p.y + size.y - 3), col(theme().accent),
+             ImGui::GetStyle().WindowRounding, 0, u * .14f);
+  const auto handle = [&](const char *id, ImVec2 c, ImVec2 half, bool x, bool y) {
+    ImGui::SetCursorScreenPos(ImVec2(c.x - half.x - u * .5f, c.y - half.y - u * .5f));
+    ImGui::InvisibleButton(id, ImVec2(half.x * 2 + u, half.y * 2 + u));
     const bool active = ImGui::IsItemActive();
-    if (active) {
-      gSliding = true;
-      gDraft[i] = low[i] + ImClamp((ImGui::GetIO().MousePos.x - p.x) / width, 0.0f, 1.0f) * (high[i] - low[i]);
-    }
-    // diterapkan saat dilepas, supaya slider tidak lari dari jari
-    if (ImGui::IsItemDeactivated()) gSize[i] = gDraft[i], saveSize();
-    ImDrawList *d = ImGui::GetWindowDrawList();
-    const float y = p.y + u, x = p.x + width * (gDraft[i] - low[i]) / (high[i] - low[i]);
-    d->AddRectFilled(ImVec2(p.x, y - u * .15f), ImVec2(p.x + width, y + u * .15f), col(theme().text, .2f), u * .15f);
-    d->AddRectFilled(ImVec2(p.x, y - u * .15f), ImVec2(x, y + u * .15f), col(theme().accent), u * .15f);
-    d->AddCircleFilled(ImVec2(x, y), u * (active ? .85f : .65f), col(ImVec4(1, 1, 1, 1)));
-    d->AddCircle(ImVec2(x, y), u * (active ? .85f : .65f), col(ImVec4(0, 0, 0, .35f)), 0, 1.5f);
-    ImGui::EndGroup();
-  }
+    if (active && x) gSize[0] = ImClamp(gSize[0] + ImGui::GetIO().MouseDelta.x / w, .55f, .95f);
+    if (active && y) gSize[1] = ImClamp(gSize[1] + ImGui::GetIO().MouseDelta.y / h, .6f, 1.0f);
+    if (ImGui::IsItemDeactivated()) saveSize();
+    const float g = active ? u * .15f : 0;
+    frost(d, ImVec2(c.x - half.x - g, c.y - half.y - g), ImVec2(c.x + half.x + g, c.y + half.y + g),
+          ImMin(half.x, half.y) + g, theme().accent, .9f);
+  };
+  handle("right", ImVec2(p.x + size.x - u * .7f, p.y + size.y / 2), ImVec2(u * .3f, u * 2), true, false);
+  handle("bottom", ImVec2(p.x + size.x / 2, p.y + size.y - u * .7f), ImVec2(u * 2, u * .3f), false, true);
+  handle("corner", ImVec2(p.x + size.x - u * 1.2f, p.y + size.y - u * 1.2f), ImVec2(u * .75f, u * .75f), true, true);
+  ImGui::SetCursorScreenPos(ImVec2(p.x + side + u * 1.5f, p.y + head + u));
+  ImGui::Text("Drag the handles to resize");
+  ImGui::SetCursorScreenPos(ImVec2(p.x + side + u * 1.5f, p.y + head + u * 2.8f));
+  if (pill("Done", u * 6, 0)) gEdit = false;
 }
 
 // Tombol reset berupa ikon: berubah warna dan berputar saat dipencet.
@@ -1107,7 +1245,8 @@ bool resetIcon(ImVec2 c) {
   const float turn = (1 - left * left * left) * IM_PI * 2, r = u * .36f;
   const ImVec4 back = mix(fill(), theme().accent, hot), ink = mix(theme().text, inkOn(theme().accent), hot);
   ImDrawList *d = ImGui::GetWindowDrawList();
-  d->AddCircleFilled(c, u * (active ? .72f : .82f), col(back));
+  const float size = u * (active ? .72f : .82f);
+  frost(d, ImVec2(c.x - size, c.y - size), ImVec2(c.x + size, c.y + size), size, back, glassOn() ? .2f + .6f * hot : 1);
   const float end = turn + IM_PI * 1.6f;
   d->PathArcTo(c, r, turn, end, 24);
   d->PathStroke(col(ink), 0, u * .12f);
@@ -1131,7 +1270,7 @@ void modsPage() {
   for (const auto &m : gViewPlugins) {
     const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + width, p.y + height);
     const bool active = m.seen > 0 && now - m.seen < 3;
-    surface(d, p, q, u * .8f);
+    d->AddRectFilled(p, q, col(theme().text, .07f), u * .8f);
     const ImVec2 dot(p.x + u, p.y + u * 1.1f);
     const ImVec4 green = rgb(0x30D158);
     const ImVec4 color = active ? green : m.failed ? rgb(0xFF453A) : m.loaded ? theme().text : gray();
@@ -1162,7 +1301,8 @@ void drawToast(float w) {
   const float u = unit(), wide = ImGui::CalcTextSize(name.c_str()).x + u * 3, high = u * 2.2f;
   const ImVec2 p((w - wide) / 2, -high + (high + u) * show);
   ImDrawList *d = ImGui::GetForegroundDrawList();
-  d->AddRectFilled(p, ImVec2(p.x + wide, p.y + high), col(theme().card, .95f), high / 2);
+  if (glassOn()) gPanes.push_back({p.x, p.y, wide, high, high / 2, 1, u});
+  frost(d, p, ImVec2(p.x + wide, p.y + high), high / 2, glassOn() ? theme().text : theme().card, glassOn() ? .08f : 1);
   d->AddCircleFilled(ImVec2(p.x + u, p.y + high / 2), u * .28f, col(rgb(0x30D158)));
   d->AddText(ImVec2(p.x + u * 1.8f, p.y + (high - u) / 2), col(theme().text), name.c_str());
 }
@@ -1170,11 +1310,12 @@ void drawToast(float w) {
 // Ikon menu: kotak membulat ala Pengaturan iOS, warnanya ikut tema.
 void drawIcon(ImDrawList *d, int icon, ImVec2 p, float s, bool selected) {
   const ImVec2 c(p.x + s / 2, p.y + s / 2);
-  const ImVec4 back = selected ? inkOn(theme().accent) : fill();
-  const ImU32 ink = col(selected ? theme().accent : theme().text);
+  const bool solid = selected && !glassOn();
+  const ImVec4 back = solid ? inkOn(theme().accent) : selected ? theme().accent : fill();
+  const ImU32 ink = col(solid ? theme().accent : selected ? inkOn(theme().accent) : theme().text);
   const float t = s * .085f;
   const auto at = [&](float x, float y) { return ImVec2(c.x + x * s, c.y + y * s); };
-  d->AddRectFilled(p, ImVec2(p.x + s, p.y + s), col(back), s * .26f);
+  d->AddRectFilled(p, ImVec2(p.x + s, p.y + s), selected || !glassOn() ? col(back) : col(theme().text, .12f), s * .26f);
   if (icon == 0) {
     for (int i = -1; i <= 1; ++i) {
       d->AddCircleFilled(at(-.23f, i * .19f), t * .7f, ink);
@@ -1223,6 +1364,9 @@ void logoButton(float w, float h, std::vector<ImVec4> &rects) {
   if (ImGui::IsItemDeactivated() && !moved) gOpen = !gOpen;
   approach(press, ImGui::IsItemActive() ? 1.0f : 0.0f);
   const float shrink = size * 0.08f * press;
+  if (glassOn())
+    gPanes.push_back({p.x + pad + shrink, p.y + pad + shrink, size - shrink * 2, size - shrink * 2,
+                      (size - shrink * 2) * .24f, 1, unit()});
   drawLogo(ImGui::GetWindowDrawList(), ImVec2(p.x + pad + shrink, p.y + pad + shrink), size - shrink * 2);
   addRect(rects);
   ImGui::End();
@@ -1239,7 +1383,7 @@ float searchPill(ImVec2 right, float maxWidth) {
   const ImVec2 p(right.x - width, right.y - h / 2), q(right.x, right.y + h / 2);
   const ImVec4 back = open ? theme().accent : fill(), ink = open ? inkOn(theme().accent) : theme().text;
   ImDrawList *d = ImGui::GetWindowDrawList();
-  d->AddRectFilled(p, q, col(back), h / 2);
+  frost(d, p, q, h / 2, open ? theme().accent : theme().text, open ? .8f : .12f);
   const ImVec2 c(p.x + h * .46f, p.y + h * .46f);
   d->AddCircle(c, u * .32f, col(ink), 0, u * .11f);
   d->AddLine(ImVec2(c.x + u * .23f, c.y + u * .23f), ImVec2(c.x + u * .5f, c.y + u * .5f), col(ink), u * .11f);
@@ -1289,6 +1433,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
     position.y = ImClamp(position.y, 0.0f, ImMax(h - want.y, 0.0f));
   }
   gSliding = false;
+  if (gEdit) wide = Spring{gSize[0]}, tall = Spring{gSize[1]};
   ImGui::SetNextWindowSize(want);
   ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -1324,13 +1469,13 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   // menu samping
   const char *names[] = {"Logs", "Script", "Theme", "Settings", "Mods"};
   const float y = p.y + top + marker.to(static_cast<float>(current)) * (row + gap);
-  d->AddRectFilled(ImVec2(p.x + u * .5f, y), ImVec2(p.x + side - u * .5f, y + row), col(theme().accent), u * .65f);
+  frost(d, ImVec2(p.x + u * .5f, y), ImVec2(p.x + side - u * .5f, y + row), u * .65f, theme().accent, .28f);
   for (int i = 0; i < 5; ++i) {
     const ImVec2 at(p.x + u * .5f, p.y + top + i * (row + gap));
     ImGui::SetCursorScreenPos(at);
-    if (tap(names[i], ImVec2(side - u, row)) && current != i) current = i, slide = Spring{};
+    if (tap(names[i], ImVec2(side - u, row)) && current != i) current = i, slide = Spring{}, gEdit = false;
     drawIcon(d, i, ImVec2(at.x + u * .5f, at.y + (row - u * 1.6f) / 2), u * 1.6f, i == current);
-    d->AddText(ImVec2(at.x + u * 2.7f, at.y + (row - u) / 2), col(i == current ? inkOn(theme().accent) : theme().text), names[i]);
+    d->AddText(ImVec2(at.x + u * 2.7f, at.y + (row - u) / 2), col(i == current && !glassOn() ? inkOn(theme().accent) : theme().text), names[i]);
   }
 
   // toolbar atas: judul, cari / reset, tombol tutup
@@ -1354,7 +1499,6 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
       } else {
         const float base[3] = {.68f, .9f, 1};
         std::memcpy(gSize, base, sizeof(gSize));
-        std::memcpy(gDraft, base, sizeof(gDraft));
         saveSize();
       }
     }
@@ -1363,7 +1507,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   boldText(d, big, u * 1.55f, ImVec2(p.x + side + u * 1.4f, p.y + u * 1.27f), col(theme().text), names[current]);
   ImGui::SetCursorScreenPos(ImVec2(c.x - u, c.y - u));
   if (tap("close", ImVec2(u * 2, u * 2))) gOpen = false;
-  d->AddCircleFilled(c, u * .75f, col(fill(), ImGui::IsItemActive() ? .5f : 1));
+  frost(d, ImVec2(c.x - u * .75f, c.y - u * .75f), ImVec2(c.x + u * .75f, c.y + u * .75f), u * .75f, theme().text, ImGui::IsItemActive() ? .3f : .12f);
   const float r = u * .24f;
   d->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), col(gray()), u * .11f);
   d->AddLine(ImVec2(c.x + r, c.y - r), ImVec2(c.x - r, c.y + r), col(gray()), u * .11f);
@@ -1373,6 +1517,9 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   ImGui::SetCursorScreenPos(ImVec2(p.x + side + u * .6f + (1 - t) * u * 5, p.y + head));
   ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha * ImClamp(t, 0.0f, 1.0f));
   ImGui::PushID(current);
+  if (gEdit) {
+    editPanel(p, size, side, head, w, h);
+  } else {
   // latar panel sama seperti toolbar atas
   beginCard("page", ImVec2(size.x - side - u * 1.2f, size.y - head - u * .6f));
   gNested = true;
@@ -1386,6 +1533,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   }
   gNested = false;
   endCard();
+  }
   ImGui::PopID();
   ImGui::PopStyleVar();
   ImGui::End();
@@ -1427,6 +1575,7 @@ void setupLook(float h) {
   }
 
   ImGui::StyleColorsDark();
+  io.ConfigDebugHighlightIdConflicts = false;
   ImGuiStyle &style = ImGui::GetStyle();
   style.WindowRounding = size * 1.2f;
   style.FrameRounding = style.ChildRounding = size * .7f;
@@ -1447,7 +1596,6 @@ void setupLook(float h) {
     if (std::fscanf(file, "%f %f %f", v, v + 1, v + 2) == 3 &&
         std::all_of(v, v + 3, [](float x) { return x >= .5f && x <= 1.2f; })) {
       std::memcpy(gSize, v, sizeof(gSize));
-      std::memcpy(gDraft, v, sizeof(gDraft));
     }
     std::fclose(file);
   }
