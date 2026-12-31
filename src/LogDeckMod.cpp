@@ -2,6 +2,7 @@
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <dlfcn.h>
+#include <jni.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -50,6 +51,8 @@ struct Settings {
 } gSet;
 std::deque<std::string> gJobs; // run, file, clear, save, reset
 bool gQuit = false;
+bool gMenuOpen = false, gHudScreen = false, gHudDirty = false; // dijaga gMutex
+JavaVM *gVm = nullptr;
 bool gWantText = false;                  // GUI butuh keyboard
 std::deque<std::string> gViewLog, gViewOut; // salinan untuk GUI
 
@@ -333,13 +336,85 @@ void save() {
   out("failed to save log");
 }
 
+// ---------- Sembunyikan HUD Minecraft + overlay Levi ----------
+bool jniFailed(JNIEnv *env) {
+  if (!env->ExceptionCheck()) return false;
+  env->ExceptionClear();
+  return true;
+}
+
+// Cara yang sama dengan tombol "Toggle HUD" bawaan Levi: overlay launcher disembunyikan.
+void setLeviHidden(JNIEnv *env, bool hidden) {
+  jclass thread = env->FindClass("android/app/ActivityThread");
+  if (jniFailed(env) || !thread) return;
+  jmethodID current = env->GetStaticMethodID(thread, "currentApplication", "()Landroid/app/Application;");
+  if (jniFailed(env) || !current) return;
+  jobject app = env->CallStaticObjectMethod(thread, current);
+  if (jniFailed(env) || !app) return;
+  jmethodID getLoader = env->GetMethodID(env->GetObjectClass(app), "getClassLoader", "()Ljava/lang/ClassLoader;");
+  if (jniFailed(env) || !getLoader) return;
+  jobject loader = env->CallObjectMethod(app, getLoader);
+  if (jniFailed(env) || !loader) return;
+  jmethodID load = env->GetMethodID(env->GetObjectClass(loader), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+  if (jniFailed(env) || !load) return;
+  jstring name = env->NewStringUTF("org.levimc.launcher.core.mods.inbuilt.overlay.InbuiltOverlayManager");
+  auto manager = static_cast<jclass>(env->CallObjectMethod(loader, load, name));
+  if (jniFailed(env) || !manager) return;
+  jmethodID get = env->GetStaticMethodID(manager, "getInstance",
+                                         "()Lorg/levimc/launcher/core/mods/inbuilt/overlay/InbuiltOverlayManager;");
+  if (jniFailed(env) || !get) return;
+  jobject instance = env->CallStaticObjectMethod(manager, get);
+  if (jniFailed(env) || !instance) return;
+  jmethodID set = env->GetMethodID(manager, "setLauncherHudHidden", "(Z)V");
+  if (jniFailed(env) || !set) return;
+  env->CallVoidMethod(instance, set, static_cast<jboolean>(hidden));
+  jniFailed(env);
+}
+
+// F1 = Hide HUD bawaan Minecraft.
+void pressF1(JNIEnv *env) {
+  jclass type = env->FindClass("android/app/Instrumentation");
+  if (jniFailed(env) || !type) return;
+  jmethodID init = env->GetMethodID(type, "<init>", "()V");
+  jmethodID send = env->GetMethodID(type, "sendKeyDownUpSync", "(I)V");
+  if (jniFailed(env) || !init || !send) return;
+  jobject instrumentation = env->NewObject(type, init);
+  if (jniFailed(env) || !instrumentation) return;
+  env->CallVoidMethod(instrumentation, send, 131); // KEYCODE_F1
+  jniFailed(env);
+}
+
+// Thread terpisah: sendKeyDownUpSync menunggu UI thread, jadi tidak boleh menahan thread lain.
+void applyHud(bool hidden, bool levi, bool f1) {
+  if (!gVm || (!levi && !f1)) return;
+  std::thread([=] {
+    JNIEnv *env = nullptr;
+    if (gVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+    if (env->PushLocalFrame(32) == 0) {
+      if (f1) pressF1(env);
+      if (levi) setLeviHidden(env, hidden);
+      env->PopLocalFrame(nullptr);
+    }
+    gVm->DetachCurrentThread();
+  }).detach();
+}
+
 void worker() {
+  bool leviHidden = false, mcHidden = false;
   resetLua();
   loadPlugins();
   bool keyboard = false;
   std::unique_lock<std::mutex> lock(gMutex);
   while (!gQuit) {
     const Settings s = gSet;
+    gHudDirty = false;
+    const bool hide = s.enabled && gMenuOpen;
+    const bool levi = hide != leviHidden;
+    // F1 hanya dikirim saat layar gameplay; kalau lagi di pause, ditunda sampai lanjut main
+    const bool f1 = hide != mcHidden && gHudScreen;
+    if (levi) leviHidden = hide;
+    if (f1) mcHidden = hide;
+    applyHud(hide, levi, f1);
     std::deque<std::string> jobs;
     jobs.swap(gJobs);
     lock.unlock();
@@ -377,9 +452,10 @@ void worker() {
       lock.lock();
     }
     gWake.wait_for(lock, std::chrono::seconds(1),
-                   [&] { return gQuit || !gJobs.empty() || keyboard != gWantText; });
+                   [&] { return gQuit || gHudDirty || !gJobs.empty() || keyboard != gWantText; });
   }
   lock.unlock();
+  applyHud(false, leviHidden, mcHidden); // kembalikan HUD kalau mod dimatikan
   if (gLua) lua_close(gLua);
   gLua = nullptr;
 }
@@ -433,7 +509,7 @@ bool onText(const pl::input::TextInputEvent &e) {
 
 bool onKey(const pl::input::KeyEvent &e) {
   std::lock_guard<std::mutex> lock(gMutex);
-  if (!gSet.enabled || !gWantText) return false;
+  if (!gSet.enabled || !gWantText || e.keyCode == 131) return false; // F1 buat game
   if (e.isKeyDown) gInput.push_back({2, static_cast<float>(e.keyCode), 0, false, e.unicodeChar, {}});
   return true;
 }
@@ -483,7 +559,7 @@ void job(const char *name) {
 struct Pane {
   float x, y, w, h, radius, alpha, unit;
 };
-std::vector<Pane> gPanes; // hanya thread render
+std::vector<Pane> gPanes, gTopPanes; // hanya thread render; gTopPanes = kaca popup
 bool gGlass = true;
 float gClarity = .5f;
 struct GlassFx {
@@ -556,8 +632,8 @@ GLuint makeProgram(const char *fragment) {
   return 0;
 }
 
-void drawGlass(int w, int h, const float *tintColor) {
-  if (!glassOn() || gPanes.empty()) return;
+void drawGlass(int w, int h, const float *tintColor, const std::vector<Pane> &panes) {
+  if (!glassOn() || panes.empty()) return;
   // state GL milik game disimpan dulu, dikembalikan di akhir
   GLint program, active, texture, sampler, vao, drawFbo, readFbo, view[4], blend[6];
   GLboolean mask[4], was[6];
@@ -633,7 +709,7 @@ void drawGlass(int w, int h, const float *tintColor) {
     glBindTexture(GL_TEXTURE_2D, gFx.tex[1]);
     glUniform2f(uniform(gFx.pane, "uScreen"), w, h);
     glUniform3fv(uniform(gFx.pane, "uColor"), 1, tintColor);
-    for (const Pane &p : gPanes) {
+    for (const Pane &p : panes) {
       const float m = p.unit * 2.5f, bottom = h - p.y - p.h;
       glUniform4f(uniform(gFx.pane, "uQuad"), (p.x - m) / w * 2 - 1, (bottom - m) / h * 2 - 1,
                   (p.x + p.w + m) / w * 2 - 1, (bottom + p.h + m) / h * 2 - 1);
@@ -746,11 +822,84 @@ void saveTheme() {
   }
 }
 
+// ---------- Floating button ----------
+enum { kCircle, kRounded, kSquare, kPill };
+struct FloatingButton {
+  float opacity = 1, scale = 1;
+  int shape = kRounded;
+  bool pauseOnly = false, custom = false; // custom: warna sendiri, bukan aksen tema
+};
+FloatingButton gButton;
+bool gButtonHome = false; // kembalikan posisi tombol
+ImVec2 gButtonCenter(-1, -1); // titik asal animasi buka menu
+float gButtonDiameter = 0;
+// HSV: floating button, tombol Yes, tombol No
+const float kPick[3][3] = {{0, 0, 1}, {.375f, .77f, .82f}, {.009f, .77f, 1}};
+float gPick[3][3] = {{0, 0, 1}, {.375f, .77f, .82f}, {.009f, .77f, 1}};
+
+float shapeWide(int shape) { return shape == kPill ? 1.7f : 1.0f; }
+float shapeRound(int shape) { return shape == kRounded ? .24f : shape == kSquare ? .06f : .5f; }
+
+void saveButton() {
+  if (FILE *file = std::fopen((gModDir + "/button.txt").c_str(), "w")) {
+    std::fprintf(file, "%f %f %d %d %d", gButton.opacity, gButton.scale, gButton.shape, gButton.pauseOnly ? 1 : 0,
+                 gButton.custom ? 1 : 0);
+    for (const auto &color : gPick) std::fprintf(file, " %f %f %f", color[0], color[1], color[2]);
+    std::fclose(file);
+  }
+}
+
+void loadButton() {
+  FILE *file = std::fopen((gModDir + "/button.txt").c_str(), "r");
+  if (!file) return;
+  float v[14] = {};
+  int n = 0;
+  while (n < 14 && std::fscanf(file, "%f", v + n) == 1) ++n;
+  std::fclose(file);
+  if (n != 14 || !(v[0] >= .15f && v[0] <= 1 && v[1] >= .5f && v[1] <= 1.8f && v[2] >= 0 && v[2] < 4) ||
+      !std::all_of(v + 5, v + 14, [](float x) { return x >= 0 && x <= 1; }))
+    return;
+  gButton = {v[0], v[1], static_cast<int>(v[2]), v[3] > .5f, v[4] > .5f};
+  std::memcpy(gPick, v + 5, sizeof(gPick));
+}
+
+// Status layar dari preloader Levi (fungsi yang sama dipakai launcher-nya).
+using ScreenFn = unsigned char (*)(void *, void *);
+ScreenFn gIsPause = nullptr, gIsHud = nullptr;
+bool gPaused = false;
+bool gDetected = false; // deteksi terbukti jalan; sebelum itu tombol tidak disembunyikan
+
+void findScreenState() {
+  void *lib = dlopen("libpreloader.so", RTLD_NOW);
+  const auto find = [&](const char *name) {
+    const std::string full = std::string("Java_org_levimc_launcher_preloader_PreloaderInput_") + name;
+    void *symbol = dlsym(RTLD_DEFAULT, full.c_str());
+    if (!symbol && lib) symbol = dlsym(lib, full.c_str());
+    return reinterpret_cast<ScreenFn>(symbol);
+  };
+  gIsPause = find("nativeIsPauseMenuOpen");
+  gIsHud = find("nativeIsHudScreenOpen");
+}
+
+void updateScreenState() {
+  const bool was = gPaused;
+  gPaused = gIsPause && gIsPause(nullptr, nullptr);
+  gDetected = gDetected || gPaused || (gIsHud && gIsHud(nullptr, nullptr));
+  // lanjut main: panel ikut ditutup supaya layar bersih
+  if (gButton.pauseOnly && was && !gPaused) gOpen = false;
+}
+
+bool buttonVisible() { return !gButton.pauseOnly || !gDetected || gPaused; }
+
 // Logo: ikon aplikasi dengan tiga baris "log" yang bergerak.
-void drawLogo(ImDrawList *d, ImVec2 p, float s) {
-  const ImU32 back = col(theme().accent), ink = col(glassOn() ? theme().text : inkOn(theme().accent));
-  if (glassOn()) frost(d, p, ImVec2(p.x + s, p.y + s), s * .24f, theme().accent, .2f);
-  else d->AddRectFilled(p, ImVec2(p.x + s, p.y + s), back, s * 0.24f);
+// wide/round/tint dipakai floating button; default = logo persegi warna tema.
+void drawLogo(ImDrawList *d, ImVec2 p, float s, float wide = 0, float round = .24f, const ImVec4 *tint = nullptr) {
+  const ImVec4 main = tint ? *tint : theme().accent;
+  const ImVec2 q(p.x + (wide > 0 ? wide : s), p.y + s);
+  const ImU32 ink = col(glassOn() ? theme().text : inkOn(main));
+  if (glassOn()) frost(d, p, q, s * round, main, tint ? .45f : .2f);
+  else d->AddRectFilled(p, q, col(main), s * round);
+  p.x += (q.x - p.x - s) / 2; // ikon tetap di tengah
   const float time = static_cast<float>(ImGui::GetTime());
   for (int i = 0; i < 3; ++i) {
     const float y = p.y + s * (0.30f + 0.20f * i);
@@ -928,6 +1077,20 @@ void hairline(float indent) {
   ImGui::Dummy(ImVec2(0, 1));
 }
 
+float gPageTime = 0, gMenuTime = 0; // detik sejak halaman / menu muncul
+
+// 0..1 untuk item ke-i: muncul satu per satu.
+float stagger(float time, int i) {
+  const float t = ImClamp((time - .06f * i) / .25f, 0.0f, 1.0f);
+  return 1 - (1 - t) * (1 - t) * (1 - t);
+}
+
+// Efek diketik: huruf keluar satu-satu (teks ASCII).
+std::string typed(const std::string &text, float time, float delay) {
+  const float n = ImMax(time - delay, 0.0f) * 28;
+  return text.substr(0, static_cast<size_t>(ImMin(n, static_cast<float>(text.size()))));
+}
+
 void logPage() {
   const float u = unit(), width = ImGui::GetContentRegionAvail().x;
   static const char *levels[] = {"All", "Debug", "Info", "Warn", "Error"};
@@ -943,10 +1106,15 @@ void logPage() {
   const bool bottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 5.0f;
   const float speed = gAnim[ImGui::GetID("bar")].speed;
   if (gViewLog.empty()) ImGui::TextDisabled("No log lines to show.");
+  int order = 0; // hanya baris yang kelihatan yang dihitung
   for (const auto &line : gViewLog) {
     if (line.size() < 2) continue;
     const char level = line[0];
     const bool error = level == 'E' || level == 'F';
+    const float show = ImGui::IsRectVisible(ImVec2(width, u * 1.2f)) ? stagger(gPageTime, order++) : 1.0f;
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ImMax(show, .01f));
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    ImGui::SetCursorScreenPos(ImVec2(start.x + (1 - show) * u * 2, start.y));
     const ImVec2 at = ImGui::GetCursorScreenPos(), end(at.x + u * 1.15f, at.y + u * 1.15f);
     const char letter[] = {level, 0};
     ImDrawList *list = ImGui::GetWindowDrawList();
@@ -959,6 +1127,7 @@ void logPage() {
     ImGui::TextUnformatted(line.c_str() + 2);
     ImGui::PopTextWrapPos();
     hairline(u * 1.7f);
+    ImGui::PopStyleVar();
   }
   if (bottom && speed == 0 && !ImGui::IsMouseDown(0)) ImGui::SetScrollHereY(1.0f);
   endCard();
@@ -1122,7 +1291,7 @@ void colorSlider(const char *name, float *color, int part) {
     if (part == 0 && color[2] < .15f) color[2] = .6f;
     applyTheme();
   }
-  if (ImGui::IsItemDeactivated()) saveTheme();
+  if (ImGui::IsItemDeactivated()) saveTheme(), saveButton();
   ImDrawList *d = ImGui::GetWindowDrawList();
   const float mid = p.y + u * .7f;
   const auto sample = [&](float t) {
@@ -1170,20 +1339,8 @@ void glassRow(float width) {
   ImGui::Dummy(ImVec2(width, height));
 }
 
-void themePage() {
-  const float u = unit(), width = ImGui::GetContentRegionAvail().x;
-  const bool glassHit = match("liquid glass clarity", 2);
-  const bool pickHit = match("accent background hue saturation brightness color", 2);
-  const bool swatchHit = match("color palette white gray black red orange yellow green cyan blue purple", 2);
-  if (!glassHit && !pickHit && !swatchHit) ImGui::TextDisabled("No results.");
-  if (glassHit) glassRow(width);
-  static const char *targets[] = {"Accent", "Background"};
-  static Spring thumb;
-  static int target = 0;
-  if (pickHit) segmented(targets, 2, target, thumb, width);
-  float *color = gHsv[target == 0 ? 1 : 0];
-
-  if (pickHit) {
+void hsvCard(float *color, float width) {
+  const float u = unit();
   const ImVec2 box = ImGui::GetCursorScreenPos();
   surface(ImGui::GetWindowDrawList(), box, ImVec2(box.x + width, box.y + u * 10.2f), u * .8f);
   ImGui::SetCursorScreenPos(ImVec2(box.x + u, box.y + u * .6f));
@@ -1194,24 +1351,47 @@ void themePage() {
   ImGui::EndGroup();
   ImGui::SetCursorScreenPos(box);
   ImGui::Dummy(ImVec2(width, u * 10.2f));
-  }
+}
 
+// Sepuluh warna cepat. true kalau salah satu dipilih.
+bool swatchRow(float *color, float width) {
+  const float u = unit();
   const int quick[] = {0xFFFFFF, 0x8E8E93, 0x000000, 0xFF453A, 0xFF9F0A, 0xFFD60A, 0x30D158, 0x40C8E0, 0x0A84FF, 0xBF5AF2};
   const float cell = width / 10;
   const ImVec2 p = ImGui::GetCursorScreenPos();
-  for (int i = 0; swatchHit && i < 10; ++i) {
+  bool picked = false;
+  for (int i = 0; i < 10; ++i) {
     ImGui::PushID(i);
     ImGui::SetCursorScreenPos(ImVec2(p.x + cell * i, p.y));
     const ImVec4 swatch = rgb(quick[i]);
     if (tap("swatch", ImVec2(cell, u * 2.2f))) {
       ImGui::ColorConvertRGBtoHSV(swatch.x, swatch.y, swatch.z, color[0], color[1], color[2]);
-      applyTheme();
-      saveTheme();
+      picked = true;
     }
     const ImVec2 c(p.x + cell * (i + .5f), p.y + u * 1.1f);
     ImGui::GetWindowDrawList()->AddCircleFilled(c, u * .75f, col(swatch));
     ImGui::GetWindowDrawList()->AddCircle(c, u * .75f, col(gray()), 0, 1.5f);
     ImGui::PopID();
+  }
+  return picked;
+}
+
+void themePage() {
+  const float width = ImGui::GetContentRegionAvail().x;
+  const bool glassHit = match("liquid glass clarity", 2);
+  const bool pickHit = match("accent background hue saturation brightness color", 2);
+  const bool swatchHit = match("color palette white gray black red orange yellow green cyan blue purple", 2);
+  if (!glassHit && !pickHit && !swatchHit) ImGui::TextDisabled("No results.");
+  if (glassHit) glassRow(width);
+  static const char *targets[] = {"Accent", "Background"};
+  static Spring thumb;
+  static int target = 0;
+  if (pickHit) segmented(targets, 2, target, thumb, width);
+  float *color = gHsv[target == 0 ? 1 : 0];
+  if (pickHit) hsvCard(color, width);
+  if (swatchHit && swatchRow(color, width)) {
+    applyTheme();
+    saveTheme();
   }
 }
 
@@ -1224,10 +1404,95 @@ void saveSize() {
 
 bool gEdit = false;
 
-void settingsPage() {
+// Slider 0..1 bergaya sama dengan slider Clarity.
+void valueSlider(const char *id, float &value, float width) {
+  const float u = unit(), wide = width - u * 2;
+  const ImVec2 p = ImGui::GetCursorScreenPos();
+  const float x = p.x + u, mid = p.y + u * .9f;
+  ImGui::InvisibleButton(id, ImVec2(width, u * 1.8f));
+  if (ImGui::IsItemActive()) gSliding = true, value = ImClamp((ImGui::GetIO().MousePos.x - x) / wide, 0.0f, 1.0f);
+  if (ImGui::IsItemDeactivated()) saveButton();
+  ImDrawList *d = ImGui::GetWindowDrawList();
+  d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide, mid + 4), col(theme().text, .2f), 4);
+  d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide * value, mid + 4), col(theme().accent), 4);
+  knob(d, ImVec2(x + wide * value, mid), theme().accent);
+}
+
+void floatingButtonSettings(float width) {
   const float u = unit();
+  ImGui::TextDisabled("Floating button");
+
+  const ImVec2 row = ImGui::GetCursorScreenPos();
+  if (toggle("pauseOnly", gButton.pauseOnly)) gButton.pauseOnly = !gButton.pauseOnly, saveButton();
+  ImGui::GetWindowDrawList()->AddText(ImVec2(row.x + u * 3.2f, row.y + u * .28f), col(theme().text),
+                                      "Show only in pause menu");
+  if (gButton.pauseOnly && (!gIsPause || !gDetected)) {
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextDisabled("%s", !gIsPause ? "Pause detection is not available on this launcher, so the button stays visible."
+                                        : "Takes effect after you enter a world.");
+    ImGui::PopTextWrapPos();
+  }
+
+  // pratinjau
+  const float s = ImGui::GetIO().DisplaySize.y * .11f * gButton.scale, wide = s * shapeWide(gButton.shape);
+  const float boxH = ImMax(s + u * 1.2f, u * 4);
+  const ImVec2 box = ImGui::GetCursorScreenPos();
+  ImDrawList *d = ImGui::GetWindowDrawList();
+  d->AddRectFilled(box, ImVec2(box.x + width, box.y + boxH), col(theme().text, .07f), u * .8f);
+  d->AddText(ImVec2(box.x + u * .8f, box.y + u * .6f), col(gray()), "Preview");
+  const ImVec4 tint = hsv(gPick[0]);
+  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * gButton.opacity);
+  drawLogo(d, ImVec2(box.x + (width - wide) / 2, box.y + (boxH - s) / 2), s, wide, shapeRound(gButton.shape),
+           gButton.custom ? &tint : nullptr);
+  ImGui::PopStyleVar();
+  ImGui::Dummy(ImVec2(width, boxH));
+
+  ImGui::TextDisabled("Shape");
+  static const char *shapes[] = {"Circle", "Rounded", "Square", "Pill"};
+  static Spring thumb;
+  if (segmented(shapes, 4, gButton.shape, thumb, width)) saveButton();
+
+  ImGui::TextDisabled("Size  %d%%", static_cast<int>(gButton.scale * 100 + .5f));
+  float size = (gButton.scale - .5f) / 1.3f;
+  valueSlider("buttonSize", size, width);
+  gButton.scale = .5f + size * 1.3f;
+
+  ImGui::TextDisabled("Transparency  %d%%", static_cast<int>((1 - gButton.opacity) * 100 + .5f));
+  float clear = (1 - gButton.opacity) / .85f;
+  valueSlider("buttonClear", clear, width);
+  gButton.opacity = 1 - clear * .85f;
+  ImGui::Dummy(ImVec2(0, u * .5f));
+}
+
+void colorSettings(float width) {
+  ImGui::TextDisabled("Button colors");
+  static const char *targets[] = {"Floating", "Yes", "No"};
+  static Spring thumb;
+  static int target = 0;
+  segmented(targets, 3, target, thumb, width);
+  if (target == 0) {
+    if (!gButton.custom) std::memcpy(gPick[0], gHsv[1], sizeof(gPick[0])); // ikut aksen tema
+    else if (pill("Use theme color", unit() * 10, 1)) gButton.custom = false, saveButton();
+  }
+  float before[3];
+  std::memcpy(before, gPick[target], sizeof(before));
+  hsvCard(gPick[target], width);
+  if (target == 0 && std::memcmp(before, gPick[0], sizeof(before))) gButton.custom = true;
+  if (swatchRow(gPick[target], width)) {
+    if (target == 0) gButton.custom = true;
+    saveButton();
+  }
+  ImGui::Dummy(ImVec2(0, unit() * .5f));
+}
+
+void settingsPage() {
+  const float u = unit(), width = ImGui::GetContentRegionAvail().x;
+  const bool buttonHit = match("floating button pause menu transparency opacity size shape circle rounded square pill preview", 3);
+  const bool colorHit = match("floating button colors yes no hue saturation brightness reset", 3);
   const bool panelHit = match("panel size width height edit resize", 3), uiHit = match("ui size scale zoom", 3);
-  if (!panelHit && !uiHit) ImGui::TextDisabled("No results.");
+  if (!buttonHit && !colorHit && !panelHit && !uiHit) ImGui::TextDisabled("No results.");
+  if (buttonHit) floatingButtonSettings(width);
+  if (colorHit) colorSettings(width);
   if (panelHit) {
     ImGui::TextDisabled("Panel size");
     if (pill("Edit panel", u * 8, 0)) gEdit = true;
@@ -1301,6 +1566,7 @@ void modsPage() {
   if (toggle("popup", gPopup)) gPopup = !gPopup;
   if (gViewPlugins.empty()) ImGui::TextDisabled("No mods found.");
   const double now = realNow();
+  int order = 0;
   for (const auto &m : gViewPlugins) {
     const bool active = m.seen > 0 && now - m.seen < 3, wrong = m.failed || !m.error.empty();
     const std::string about = m.about.empty() ? "No description from this mod" : m.about;
@@ -1314,7 +1580,10 @@ void modsPage() {
     const float aboutH = ImGui::CalcTextSize(about.c_str(), nullptr, false, wrap).y;
     const float statusH = ImGui::CalcTextSize(status.c_str(), nullptr, false, wrap).y;
     const float height = u * 2.9f + aboutH + statusH;
-    const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + width, p.y + height);
+    const ImVec2 base = ImGui::GetCursorScreenPos();
+    const float show = ImGui::IsRectVisible(ImVec2(width, height)) ? stagger(gPageTime, order++) : 1.0f;
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ImMax(show, .01f));
+    const ImVec2 p(base.x + (1 - show) * u * 4, base.y), q(p.x + width, p.y + height);
     d->AddRectFilled(p, q, col(theme().text, .07f), u * .8f);
     const ImVec2 dot(p.x + u, p.y + u * 1.1f);
     const ImVec4 green = rgb(0x30D158), red = rgb(0xFF453A);
@@ -1327,6 +1596,7 @@ void modsPage() {
     d->AddText(font, u, ImVec2(at.x, at.y + u * 1.4f), col(gray()), about.c_str(), nullptr, wrap);
     d->AddText(font, u, ImVec2(at.x, at.y + u * 1.7f + aboutH), col(wrong ? red : active || m.loaded ? green : gray()), status.c_str(), nullptr, wrap);
     ImGui::Dummy(ImVec2(width, height));
+    ImGui::PopStyleVar();
   }
 }
 
@@ -1336,7 +1606,7 @@ void drawToast(float w) {
   static float left = 0;
   static Spring drop;
   if (!gPopup) gToasts.clear();
-  if (left <= 0 && !gToasts.empty()) name = gToasts.front(), gToasts.pop_front(), left = 3.5f;
+  if (left <= 0 && !gToasts.empty()) name = gToasts.front(), gToasts.pop_front(), left = 4.5f;
   left -= ImGui::GetIO().DeltaTime;
   const float show = drop.to(left > 0 ? 1.0f : 0.0f);
   if (name.empty() || show < .02f) return;
@@ -1346,7 +1616,27 @@ void drawToast(float w) {
   if (glassOn()) gPanes.push_back({p.x, p.y, wide, high, high / 2, 1, u});
   frost(d, p, ImVec2(p.x + wide, p.y + high), high / 2, glassOn() ? theme().text : theme().card, glassOn() ? .08f : 1);
   d->AddCircleFilled(ImVec2(p.x + u, p.y + high / 2), u * .28f, col(rgb(name.find(" error: ") == std::string::npos ? 0x30D158 : 0xFF453A)));
-  d->AddText(ImVec2(p.x + u * 1.8f, p.y + (high - u) / 2), col(theme().text), name.c_str());
+  d->AddText(ImVec2(p.x + u * 1.8f, p.y + (high - u) / 2), col(theme().text), typed(name, 4.5f - left, .15f).c_str());
+}
+
+// Gear: berputar sekali saat dipencet, lalu pelan selama halaman Settings terbuka.
+float gGearSpin = 1; // 0..1 sejak dipencet
+
+void drawGear(ImDrawList *d, ImVec2 c, float s, ImU32 ink, bool selected) {
+  static float idle = 0;
+  const float dt = ImMin(ImGui::GetIO().DeltaTime, 1.0f / 30);
+  gGearSpin = ImMin(gGearSpin + dt / .7f, 1.0f);
+  if (selected) idle = ImFmod(idle + dt * .7f, IM_PI * 2);
+  const float left = 1 - gGearSpin, turn = idle + (1 - left * left * left) * IM_PI * 2;
+  d->AddCircle(c, s * .17f, ink, 24, s * .11f);
+  for (int i = 0; i < 8; ++i) {
+    const float a = turn + i * IM_PI / 4;
+    const ImVec2 out(ImCos(a), ImSin(a));
+    const auto at = [&](float r, float side) {
+      return ImVec2(c.x + (out.x * r - out.y * side) * s, c.y + (out.y * r + out.x * side) * s);
+    };
+    d->AddQuadFilled(at(.2f, -.075f), at(.33f, -.048f), at(.33f, .048f), at(.2f, .075f), ink);
+  }
 }
 
 // Ikon menu: kotak membulat ala Pengaturan iOS, warnanya ikut tema.
@@ -1370,10 +1660,7 @@ void drawIcon(ImDrawList *d, int icon, ImVec2 p, float s, bool selected) {
     d->AddPolyline(right, 3, ink, 0, t);
     d->AddLine(at(.06f, -.24f), at(-.06f, .24f), ink, t);
   } else if (icon == 3) {
-    for (int i = -1; i <= 1; i += 2) {
-      d->AddLine(at(-.28f, i * .13f), at(.28f, i * .13f), ink, t);
-      d->AddCircleFilled(at(i * .11f, i * .13f), t * 1.2f, ink);
-    }
+    drawGear(d, c, s, ink, selected);
   } else if (icon == 4) {
     for (int i = 0; i < 4; ++i) {
       const float x = i % 2 ? .03f : -.25f, y = i / 2 ? .03f : -.25f;
@@ -1390,14 +1677,18 @@ void drawIcon(ImDrawList *d, int icon, ImVec2 p, float s, bool selected) {
 void logoButton(float w, float h, std::vector<ImVec4> &rects) {
   static bool moved = false;
   static float press = 0;
-  const float size = h * 0.11f, pad = size * 0.18f;
-  ImGui::SetNextWindowPos(ImVec2(w * 0.03f, h * 0.32f), ImGuiCond_FirstUseEver);
+  if (!buttonVisible()) return;
+  const float size = h * 0.11f * gButton.scale, pad = size * 0.18f, wide = size * shapeWide(gButton.shape);
+  const ImVec2 area(wide + pad * 2, size + pad * 2);
+  ImGui::SetNextWindowPos(ImVec2(w * 0.03f, h * 0.32f), gButtonHome ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
+  gButtonHome = false;
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1, 1));
   ImGui::Begin("##logo", nullptr,
                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                    ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove);
   const ImVec2 p = ImGui::GetCursorScreenPos();
-  ImGui::InvisibleButton("logo", ImVec2(size + pad * 2, size + pad * 2));
+  ImGui::InvisibleButton("logo", area);
   if (ImGui::IsItemActivated()) moved = false;
   if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0)) {
     moved = true;
@@ -1405,14 +1696,23 @@ void logoButton(float w, float h, std::vector<ImVec4> &rects) {
   }
   if (ImGui::IsItemDeactivated() && !moved) gOpen = !gOpen;
   approach(press, ImGui::IsItemActive() ? 1.0f : 0.0f);
-  const float shrink = size * 0.08f * press;
-  if (glassOn())
-    gPanes.push_back({p.x + pad + shrink, p.y + pad + shrink, size - shrink * 2, size - shrink * 2,
-                      (size - shrink * 2) * .24f, 1, unit()});
-  drawLogo(ImGui::GetWindowDrawList(), ImVec2(p.x + pad + shrink, p.y + pad + shrink), size - shrink * 2);
+  const float shrink = size * 0.08f * press, tall = size - shrink * 2, long_ = wide - shrink * 2;
+  const ImVec2 at(p.x + pad + shrink, p.y + pad + shrink);
+  const float round = shapeRound(gButton.shape);
+  if (glassOn()) gPanes.push_back({at.x, at.y, long_, tall, tall * round, gButton.opacity, unit()});
+  const ImVec4 tint = hsv(gPick[0]);
+  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, gButton.opacity);
+  drawLogo(ImGui::GetWindowDrawList(), at, tall, long_, round, gButton.custom ? &tint : nullptr);
+  ImGui::PopStyleVar();
+  // jaga tombol tetap di dalam layar (misalnya setelah diperbesar)
+  const ImVec2 pos = ImGui::GetWindowPos();
+  const ImVec2 inside(ImClamp(pos.x, 0.0f, ImMax(w - area.x, 0.0f)), ImClamp(pos.y, 0.0f, ImMax(h - area.y, 0.0f)));
+  if (inside.x != pos.x || inside.y != pos.y) ImGui::SetWindowPos(inside);
+  gButtonCenter = ImVec2(at.x + long_ / 2, at.y + tall / 2);
+  gButtonDiameter = size;
   addRect(rects);
   ImGui::End();
-  ImGui::PopStyleVar();
+  ImGui::PopStyleVar(2);
 }
 
 // Tombol cari di header: dipencet akan melebar ke kiri dan berganti warna.
@@ -1464,13 +1764,200 @@ float searchPill(ImVec2 right, float maxWidth, int page) {
   return p.x;
 }
 
+int gConfirm = 0; // halaman yang mau di-reset: 2 Theme, 3 Settings
+
+void resetPage(int page) {
+  if (page == 2) {
+    const float base[2][3] = {{0, 0, 0}, {0, 0, 1}};
+    std::memcpy(gHsv, base, sizeof(gHsv));
+    applyTheme();
+    saveTheme();
+  } else {
+    const float base[3] = {.68f, .9f, 1};
+    std::memcpy(gSize, base, sizeof(gSize));
+    saveSize();
+    gButton = FloatingButton{};
+    std::memcpy(gPick, kPick, sizeof(gPick));
+    gButtonHome = true;
+    saveButton();
+  }
+}
+
+bool colorPill(const char *label, float width, const ImVec4 &color) {
+  const ImVec2 p = ImGui::GetCursorScreenPos(), size(width, unit() * 2.2f);
+  const bool pressed = tap(label, size);
+  const float dim = ImGui::IsItemActive() ? .55f : 1;
+  ImDrawList *d = ImGui::GetWindowDrawList();
+  frost(d, p, ImVec2(p.x + size.x, p.y + size.y), size.y / 2, color, .8f * dim);
+  centerText(d, p, size, col(inkOn(color), dim), label);
+  return pressed;
+}
+
+// Popup "Are you sure?" di atas semuanya.
+void confirmDialog(float w, float h, std::vector<ImVec4> &rects) {
+  static Spring pop;
+  static int page = 0;
+  if (!gOpen) gConfirm = 0;
+  if (gConfirm) page = gConfirm;
+  const float t = pop.to(gConfirm ? 1.0f : 0.0f);
+  if (!gConfirm && t < .02f) {
+    pop = Spring{};
+    return;
+  }
+  const float u = unit(), alpha = ImClamp(t, 0.0f, 1.0f);
+  const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground;
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+
+  // peredup layar, sekaligus menahan sentuhan ke belakang
+  ImGui::SetNextWindowPos(ImVec2(0, 0));
+  ImGui::SetNextWindowSize(ImVec2(w, h));
+  ImGui::Begin("##dim", nullptr, flags);
+  ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), col(ImVec4(0, 0, 0, 1), .4f * alpha));
+  ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+  ImGui::End();
+
+  const float grow = .85f + .15f * t;
+  const ImVec2 size(u * 20 * grow, u * 9 * grow), p((w - size.x) / 2, (h - size.y) / 2), q(p.x + size.x, p.y + size.y);
+  ImGui::SetNextWindowPos(p);
+  ImGui::SetNextWindowSize(size);
+  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+  ImGui::Begin("##confirm", nullptr, flags | ImGuiWindowFlags_NoScrollbar);
+  ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+  ImDrawList *d = ImGui::GetWindowDrawList();
+  const float round = u * 1.4f;
+  if (glassOn()) {
+    gTopPanes.push_back({p.x, p.y, size.x, size.y, round, alpha, u});
+    frost(d, p, q, round, theme().text, .08f);
+  } else {
+    d->AddRectFilled(p, q, col(theme().card), round);
+  }
+  const auto line = [&](const char *text, float y, ImU32 color, bool bold) {
+    const float x = p.x + (size.x - ImGui::CalcTextSize(text).x) / 2;
+    if (bold) boldText(d, ImGui::GetFont(), u, ImVec2(x, p.y + y), color, text);
+    else d->AddText(ImVec2(x, p.y + y), color, text);
+  };
+  line("Are you sure you want to reset?", u * 1.4f, col(theme().text), true);
+  line(page == 2 ? "Theme colors will go back to default." : "All settings will go back to default.", u * 3.1f,
+       col(gray()), false);
+  const float wide = (size.x - u * 3.5f) / 2;
+  ImGui::SetCursorScreenPos(ImVec2(p.x + u * 1.25f, q.y - u * 3.4f));
+  const bool yes = colorPill("Yes", wide, hsv(gPick[1]));
+  ImGui::SetCursorScreenPos(ImVec2(p.x + u * 2.25f + wide, q.y - u * 3.4f));
+  const bool no = colorPill("No", wide, hsv(gPick[2]));
+  if (yes && gConfirm) resetPage(gConfirm);
+  if (yes || no) gConfirm = 0;
+  if (gConfirm) rects.emplace_back(0.0f, 0.0f, w, h);
+  ImGui::End();
+  ImGui::PopStyleVar(2);
+}
+
+float smooth(float t) {
+  t = ImClamp(t, 0.0f, 1.0f);
+  return t * t * (3 - 2 * t);
+}
+
+struct Morph {
+  ImVec2 min, max;
+  float radius, alpha, content;
+};
+
+// Ease-out dengan sedikit pantulan.
+float backOut(float t) {
+  const float x = ImClamp(t, 0.0f, 1.0f) - 1;
+  return 1 + 1.9f * x * x * x + .9f * x * x;
+}
+
+// t 0..1: bulat dari floating button -> melebar -> meninggi. Ditutup = kebalikannya.
+Morph morph(ImVec2 p, ImVec2 size, float rounding, float t) {
+  const ImVec2 end(p.x + size.x / 2, p.y + size.y / 2);
+  const ImVec2 from = gButtonCenter.x < 0 ? end : gButtonCenter;
+  const float start = gButtonDiameter > 0 ? gButtonDiameter : unit() * 3;
+  const float circle = ImLerp(start, start * 1.35f, smooth(t / .25f));
+  const float wide = ImLerp(circle, size.x, backOut((t - .22f) / .58f));
+  const float tall = ImLerp(circle, size.y, backOut((t - .45f) / .55f));
+  const float move = smooth((t - .08f) / .65f);
+  const ImVec2 c(ImLerp(from.x, end.x, move), ImLerp(from.y, end.y, move));
+  Morph m;
+  m.min = ImVec2(c.x - wide / 2, c.y - tall / 2);
+  m.max = ImVec2(c.x + wide / 2, c.y + tall / 2);
+  m.radius = ImLerp(ImMin(wide, tall) / 2, rounding, smooth((t - .45f) / .45f));
+  m.alpha = ImClamp(t * 8, 0.0f, 1.0f);
+  m.content = ImClamp((t - .72f) / .28f, 0.0f, 1.0f);
+  return m;
+}
+
+// ---------- Pencarian semua menu ----------
+struct Feature {
+  int page;
+  const char *label, *keys, *filter; // filter = isi kotak cari di halaman tujuan
+};
+const Feature kFeatures[] = {
+    {0, "Live / Pause log", "live pause jeda log", ""},
+    {0, "Clear / Save log", "clear save hapus simpan log", ""},
+    {0, "Filter level & source", "debug info warn error game plugins filter level", ""},
+    {1, "Run Lua code", "run lua code script jalankan", ""},
+    {1, "Run file", "run file script.lua", ""},
+    {1, "Reset Lua / Clear output", "reset lua clear output", ""},
+    {2, "Liquid Glass", "liquid glass clarity kaca blur", "liquid glass"},
+    {2, "Theme color", "accent background theme tema warna color", "accent background"},
+    {2, "Color palette", "palette swatch warna color", "color palette"},
+    {3, "Floating button", "floating button tombol transparency opacity shape pause menu", "transparency"},
+    {3, "Button colors", "button colors yes no warna tombol", "colors yes no"},
+    {3, "Panel size", "panel size edit resize ukuran", "panel size"},
+    {3, "UI size", "ui size scale zoom ukuran", "ui size"},
+    {4, "Mod popup", "popup notification notifikasi mod", ""},
+};
+
+// Daftar fitur cocok dari halaman LAIN. Dipanggil saat gMutex terkunci.
+// Return halaman tujuan kalau ada yang dipencet, atau -1.
+int otherResults(int current) {
+  static const char *pages[] = {"Logs", "Script", "Theme", "Settings", "Mods"};
+  if (!gQuery[current][0]) return -1;
+  const std::string query = lower(gQuery[current]);
+  struct Hit {
+    int page;
+    std::string label, filter;
+  };
+  std::vector<Hit> hits;
+  for (const auto &f : kFeatures)
+    if (f.page != current && lower(std::string(f.label) + " " + f.keys + " " + pages[f.page]).find(query) != std::string::npos)
+      hits.push_back({f.page, f.label, f.filter});
+  if (current != 4)
+    for (const auto &m : gViewPlugins)
+      if (lower(m.name + " " + m.about).find(query) != std::string::npos) hits.push_back({4, m.name, m.name});
+  if (hits.empty()) return -1;
+
+  const float u = unit(), row = u * 1.9f, width = ImGui::GetContentRegionAvail().x;
+  int target = -1;
+  ImGui::TextDisabled("Found in other menus");
+  beginCard("others", ImVec2(width, row * ImMin(static_cast<float>(hits.size()), 3.5f) + u * 1.2f));
+  const float inner = ImGui::GetContentRegionAvail().x;
+  for (size_t i = 0; i < hits.size(); ++i) {
+    ImGui::PushID(static_cast<int>(i));
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    if (tap("hit", ImVec2(inner, row))) {
+      target = hits[i].page;
+      std::snprintf(gQuery[target], sizeof(gQuery[target]), "%s", hits[i].filter.c_str());
+      gQuery[current][0] = 0;
+      if (current == 0) gSet.filter.clear();
+    }
+    ImDrawList *d = ImGui::GetWindowDrawList();
+    frost(d, ImVec2(p.x, p.y + 2), ImVec2(p.x + inner, p.y + row - 2), u * .5f, theme().text, .08f);
+    d->AddText(ImVec2(p.x + u * .7f, p.y + (row - u) / 2), col(theme().text), hits[i].label.c_str());
+    const char *page = pages[hits[i].page];
+    d->AddText(ImVec2(p.x + inner - ImGui::CalcTextSize(page).x - u * .7f, p.y + (row - u) / 2), col(gray()), page);
+    ImGui::PopID();
+  }
+  endCard();
+  return target;
+}
+
 void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   static ImVec2 position(-1, -1);
   static int current = 0;
   static Spring marker, slide{1, 0};
   if (position.x < 0) position = ImVec2(w * 0.17f, h * 0.05f);
-  const float alpha = ImClamp(anim, 0.0f, 1.0f);
-  ImGui::SetNextWindowPos(ImVec2(position.x, position.y + (1.0f - anim) * h * 0.12f));
+  ImGui::SetNextWindowPos(position);
   static Spring wide{gSize[0]}, tall{gSize[1]};
   const ImVec2 want(ImMin(ImMax(w * wide.to(gSize[0]), ImGui::GetFontSize() * 26), w), ImMin(ImMax(h * tall.to(gSize[1]), ImGui::GetFontSize() * 17), h));
   // hanya saat ukuran berubah: jaga panel tetap di dalam layar
@@ -1481,22 +1968,38 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   gSliding = false;
   if (gEdit) wide = Spring{gSize[0]}, tall = Spring{gSize[1]};
   ImGui::SetNextWindowSize(want);
-  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-  ImGui::Begin("##logdeck", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar);
-  if (gOpen) addRect(rects);
+  ImGui::Begin("##logdeck", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
 
   const float u = unit(), side = u * 8.4f, top = u * 3.4f, head = u * 4.1f, row = u * 2.4f, gap = u * .25f;
   const ImVec2 p = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
   const float rounding = ImGui::GetStyle().WindowRounding;
+  const Morph m = morph(p, size, rounding, anim);
+  if (gOpen) rects.emplace_back(m.min.x, m.min.y, m.max.x, m.max.y);
   // bayangan lembut di belakang jendela
-  if (glassOn()) gPanes.push_back({p.x, p.y, size.x, size.y, rounding, alpha, u});
+  if (glassOn()) gPanes.push_back({m.min.x, m.min.y, m.max.x - m.min.x, m.max.y - m.min.y, m.radius, m.alpha, u});
   for (int i = 1; i <= 8 && !glassOn(); ++i) {
     const float g = u * .12f * i;
-    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(p.x - g, p.y - g + u * .3f), ImVec2(p.x + size.x + g, p.y + size.y + g + u * .3f),
-                                                  col(ImVec4(0, 0, 0, 1), .045f), rounding + g);
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(m.min.x - g, m.min.y - g + u * .3f), ImVec2(m.max.x + g, m.max.y + g + u * .3f),
+                                                  col(ImVec4(0, 0, 0, 1), .045f * m.alpha), m.radius + g);
   }
   ImDrawList *d = ImGui::GetWindowDrawList();
+  d->PushClipRectFullScreen(); // bulatan awal bisa berada di luar area jendela
+  if (!glassOn()) d->AddRectFilled(m.min, m.max, col(theme().bg, m.alpha), m.radius);
+  const float dt = ImMin(ImGui::GetIO().DeltaTime, 1.0f / 30);
+  gMenuTime = m.content > 0 ? gMenuTime + dt : 0;
+  gPageTime = m.content > 0 ? gPageTime + dt : 0;
+  if (m.content < 1) { // logo di tengah bulatan selagi membesar
+    const float logo = u * 2.4f;
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, m.alpha * (1 - smooth((anim - .25f) / .3f)));
+    drawLogo(d, ImVec2((m.min.x + m.max.x - logo) / 2, (m.min.y + m.max.y - logo) / 2), logo);
+    ImGui::PopStyleVar();
+  }
+  d->PopClipRect();
+  // isi panel: muncul belakangan dan ikut terpotong bentuk yang sedang membesar
+  const float alpha = ImMax(m.content, .01f);
+  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+  ImGui::PushClipRect(m.min, m.max, true);
   surface(d, ImVec2(p.x + u * .55f, p.y + u * .55f), ImVec2(p.x + side, p.y + size.y - u * .6f), u * .9f);
 
   const auto move = [&](const char *id, ImVec2 at, ImVec2 area) {
@@ -1509,7 +2012,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   };
   move("drag1", p, ImVec2(side, top));
   drawLogo(d, ImVec2(p.x + u * 1.25f, p.y + u * 1.2f), u * 1.7f);
-  boldText(d, ImGui::GetFont(), u, ImVec2(p.x + u * 3.45f, p.y + u * 1.55f), col(theme().text), "LogDeck");
+  boldText(d, ImGui::GetFont(), u, ImVec2(p.x + u * 3.45f, p.y + u * 1.55f), col(theme().text), typed("LogDeck", gMenuTime, 0).c_str());
 
   // menu samping
   const char *names[] = {"Logs", "Script", "Theme", "Settings", "Mods"};
@@ -1518,9 +2021,15 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   for (int i = 0; i < 5; ++i) {
     const ImVec2 at(p.x + u * .85f, p.y + top + i * (row + gap));
     ImGui::SetCursorScreenPos(at);
-    if (tap(names[i], ImVec2(side - u * 1.15f, row)) && current != i) current = i, slide = Spring{}, gEdit = false;
-    drawIcon(d, i, ImVec2(at.x + u * .4f, at.y + (row - u * 1.6f) / 2), u * 1.6f, i == current);
-    d->AddText(ImVec2(at.x + u * 2.5f, at.y + (row - u) / 2), col(i == current && !glassOn() ? inkOn(theme().accent) : theme().text), names[i]);
+    const bool pressed = tap(names[i], ImVec2(side - u * 1.15f, row));
+    if (pressed && i == 3) gGearSpin = 0;
+    if (pressed && current != i) current = i, slide = Spring{}, gEdit = false, gPageTime = 0;
+    const float show = stagger(gMenuTime, i + 1), shift = (1 - show) * -u * 2;
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ImMax(show, .01f));
+    drawIcon(d, i, ImVec2(at.x + u * .4f + shift, at.y + (row - u * 1.6f) / 2), u * 1.6f, i == current);
+    d->AddText(ImVec2(at.x + u * 2.5f, at.y + (row - u) / 2), col(i == current && !glassOn() ? inkOn(theme().accent) : theme().text),
+               typed(names[i], gMenuTime, .1f + .09f * i).c_str());
+    ImGui::PopStyleVar();
   }
 
   // toolbar atas: judul, cari / reset, tombol tutup
@@ -1534,18 +2043,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   const float slid = shift.to(extra ? 1.0f : 0.0f);
   if (extra || slid > .05f) {
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ImClamp(slid, 0.0f, 1.0f));
-    if (resetIcon(ImVec2(right.x - u, c.y)) && extra) {
-      if (current == 2) {
-        const float base[2][3] = {{0, 0, 0}, {0, 0, 1}};
-        std::memcpy(gHsv, base, sizeof(gHsv));
-        applyTheme();
-        saveTheme();
-      } else {
-        const float base[3] = {.68f, .9f, 1};
-        std::memcpy(gSize, base, sizeof(gSize));
-        saveSize();
-      }
-    }
+    if (resetIcon(ImVec2(right.x - u, c.y)) && extra) gConfirm = current;
     ImGui::PopStyleVar();
   }
   float left;
@@ -1557,7 +2055,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   }
   move("drag2", ImVec2(p.x + side, p.y), ImVec2(ImMax(left - p.x - side, u), head));
   const float seen = ImClamp((left - titleEnd) / u + 1, 0.0f, 1.0f); // judul memudar, tidak hilang mendadak
-  boldText(d, big, u * 1.55f, ImVec2(p.x + side + u * 1.4f, p.y + u * 1.27f), col(theme().text, seen), names[current]);
+  boldText(d, big, u * 1.55f, ImVec2(p.x + side + u * 1.4f, p.y + u * 1.27f), col(theme().text, seen), typed(names[current], gPageTime, .05f).c_str());
   ImGui::SetCursorScreenPos(ImVec2(c.x - u, c.y - u));
   if (tap("close", ImVec2(u * 2, u * 2))) gOpen = false;
   frost(d, ImVec2(c.x - u, c.y - u), ImVec2(c.x + u, c.y + u), u, theme().text, ImGui::IsItemActive() ? .3f : .12f);
@@ -1578,31 +2076,46 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   gNested = true;
   {
     std::lock_guard<std::mutex> lock(gMutex);
+    const int jump = otherResults(current);
     if (current == 0) logPage();
     if (current == 1) scriptPage();
     if (current == 2) themePage();
     if (current == 3) settingsPage();
     if (current == 4) modsPage();
+    if (jump >= 0) current = jump, slide = Spring{}, gPageTime = 0;
   }
   gNested = false;
   endCard();
   }
   ImGui::PopID();
   ImGui::PopStyleVar();
+  ImGui::PopClipRect();
+  ImGui::PopStyleVar(); // alpha isi panel
   ImGui::End();
-  ImGui::PopStyleVar(2);
+  ImGui::PopStyleVar();
 }
 
 void buildUi(float w, float h) {
   std::vector<ImVec4> rects;
   gPanes.clear();
-  logoButton(w, h, rects);
-  static Spring anim;
-  const float a = anim.to(gOpen ? 1.0f : 0.0f);
-  if (gOpen || a > 0.02f) mainWindow(w, h, ImMax(a, 0.01f), rects);
+  gTopPanes.clear();
+  updateScreenState();
+  static float anim = 0; // 0 tertutup, 1 terbuka penuh
+  const float dt = ImMin(ImGui::GetIO().DeltaTime, 1.0f / 30);
+  anim = ImClamp(anim + (gOpen ? dt / .65f : -dt / .45f), 0.0f, 1.0f);
+  if (!gOpen && anim <= 0) logoButton(w, h, rects); // disembunyikan selama menu terbuka
+  if (gOpen || anim > 0) mainWindow(w, h, anim, rects);
+  confirmDialog(w, h, rects);
   std::lock_guard<std::mutex> lock(gMutex);
   drawToast(w);
   gRects = std::move(rects);
+  const bool hudScreen = gIsHud && gIsHud(nullptr, nullptr);
+  if (gMenuOpen != gOpen || gHudScreen != hudScreen) {
+    gMenuOpen = gOpen;
+    gHudScreen = hudScreen;
+    gHudDirty = true;
+    gWake.notify_one();
+  }
   const bool want = ImGui::GetIO().WantTextInput;
   if (want != gWantText) {
     gWantText = want;
@@ -1652,7 +2165,27 @@ void setupLook(float h) {
     }
     std::fclose(file);
   }
+  loadButton();
   applyTheme();
+}
+
+// Popup digambar setelah UI lain, supaya kacanya ikut memburamkan panel di belakangnya.
+void drawFrame(int w, int h) {
+  ImDrawData *all = ImGui::GetDrawData();
+  const ImGuiWindow *popup = ImGui::FindWindowByName("##confirm");
+  int split = 0;
+  while (split < all->CmdListsCount && !(popup && all->CmdLists[split] == popup->DrawList)) ++split;
+  ImDrawData under = *all;
+  under.CmdLists.resize(split);
+  under.CmdListsCount = split;
+  drawGlass(w, h, &theme().bg.x, gPanes);
+  ImGui_ImplOpenGL3_RenderDrawData(&under);
+  if (split == all->CmdListsCount) return;
+  ImDrawData over = *all;
+  over.CmdLists.erase(over.CmdLists.begin(), over.CmdLists.begin() + split);
+  over.CmdListsCount = over.CmdLists.Size;
+  drawGlass(w, h, &theme().bg.x, gTopPanes);
+  ImGui_ImplOpenGL3_RenderDrawData(&over);
 }
 
 void render(EGLDisplay display, EGLSurface surface) {
@@ -1686,9 +2219,8 @@ void render(EGLDisplay display, EGLSurface surface) {
   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
   const bool glass = glassOn();
-  drawGlass(w, h, &theme().bg.x);
+  drawFrame(w, h);
   if (glass && gFx.failed) applyTheme(); // mulai frame berikutnya pakai warna padat
-  ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
 }
 
@@ -1703,6 +2235,7 @@ EGLBoolean swapDetour(EGLDisplay display, EGLSurface surface) {
 }
 
 bool installGui() {
+  findScreenState();
   void *egl = dlopen("libEGL.so", RTLD_NOW);
   void *target = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
   if (!target) return false;
@@ -1724,6 +2257,7 @@ class LogDeckMod {
 public:
   bool load() {
     gModDir = pl::mod::NativeMod::current()->getModDir().string();
+    gVm = pl::mod::NativeMod::current()->getJavaVM();
     return true;
   }
 
@@ -1736,6 +2270,8 @@ public:
                         .onToggle([](std::string_view, bool enabled) {
                           std::lock_guard<std::mutex> lock(gMutex);
                           gSet.enabled = enabled;
+                          gHudDirty = true;
+                          gWake.notify_one();
                         })
                         .registerModule();
     if (!ok) return false;
