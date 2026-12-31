@@ -334,6 +334,186 @@ void job(const char *name) {
   gWake.notify_one();
 }
 
+// ---------- Liquid glass: gambar game di belakang jendela diburamkan lalu dibiaskan ----------
+struct Pane {
+  float x, y, w, h, radius, alpha, unit;
+};
+std::vector<Pane> gPanes; // hanya thread render
+bool gGlass = true;
+float gClarity = .5f;
+struct GlassFx {
+  GLuint blur = 0, pane = 0, vao = 0, fbo[3] = {}, tex[3] = {};
+  int w = 0, h = 0;
+  bool failed = false; // perangkat tidak mendukung: kembali ke warna padat
+} gFx;
+bool glassOn() { return gGlass && !gFx.failed; }
+
+const char *kQuad = R"(#version 300 es
+uniform vec4 uQuad;
+void main() {
+  vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  gl_Position = vec4(mix(uQuad.xy, uQuad.zw, p), 0, 1);
+})";
+const char *kBlur = R"(#version 300 es
+precision mediump float;
+uniform sampler2D uTex;
+uniform vec2 uStep, uSize;
+out vec4 o;
+void main() {
+  vec2 uv = gl_FragCoord.xy / uSize;
+  vec3 c = texture(uTex, uv).rgb * .227;
+  c += (texture(uTex, uv + uStep * 1.385).rgb + texture(uTex, uv - uStep * 1.385).rgb) * .316;
+  c += (texture(uTex, uv + uStep * 3.231).rgb + texture(uTex, uv - uStep * 3.231).rgb) * .070;
+  o = vec4(c, 1);
+})";
+const char *kPane = R"(#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform vec2 uScreen;
+uniform vec4 uRect, uStyle; // pusat+setengah ukuran; radius, alpha, tint, unit
+uniform vec3 uColor;
+out vec4 o;
+float box(vec2 p) {
+  vec2 q = abs(p) - uRect.zw + uStyle.x;
+  return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - uStyle.x;
+}
+void main() {
+  vec2 p = gl_FragCoord.xy - uRect.xy;
+  float d = box(p), u = uStyle.w;
+  vec2 n = normalize(vec2(box(p + vec2(1, 0)) - box(p - vec2(1, 0)),
+                          box(p + vec2(0, 1)) - box(p - vec2(0, 1))) + 1e-5);
+  float edge = clamp(1. + d / (u * 1.4), 0., 1.);
+  vec3 c = texture(uTex, (gl_FragCoord.xy - n * edge * edge * u * 2.2) / uScreen).rgb;
+  c = mix(vec3(dot(c, vec3(.3, .59, .11))), c, 1.4);
+  c = mix(c, uColor, uStyle.z);
+  c += smoothstep(-2.5, -.5, d) * (.15 + .45 * abs(dot(n, vec2(-.6, .8)))) + edge * edge * .07;
+  float inside = clamp(.5 - d, 0., 1.);
+  float shadow = .35 * exp(-max(d, 0.) / (u * .6)) * (1. - inside);
+  o = vec4(c * inside, inside + shadow) * uStyle.y;
+})";
+
+GLuint makeProgram(const char *fragment) {
+  const GLuint program = glCreateProgram();
+  const char *sources[] = {kQuad, fragment};
+  const GLenum types[] = {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER};
+  for (int i = 0; i < 2; ++i) {
+    const GLuint shader = glCreateShader(types[i]);
+    glShaderSource(shader, 1, &sources[i], nullptr);
+    glCompileShader(shader);
+    glAttachShader(program, shader);
+    glDeleteShader(shader);
+  }
+  glLinkProgram(program);
+  GLint ok = 0;
+  glGetProgramiv(program, GL_LINK_STATUS, &ok);
+  if (ok) return program;
+  glDeleteProgram(program);
+  return 0;
+}
+
+void drawGlass(int w, int h, const float *tintColor) {
+  if (!glassOn() || gPanes.empty()) return;
+  // state GL milik game disimpan dulu, dikembalikan di akhir
+  GLint program, active, texture, sampler, vao, drawFbo, readFbo, view[4], blend[6];
+  GLboolean mask[4], was[6];
+  const GLenum caps[] = {GL_BLEND, GL_CULL_FACE, GL_DEPTH_TEST, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_RASTERIZER_DISCARD};
+  const GLenum modes[] = {GL_BLEND_SRC_RGB,   GL_BLEND_DST_RGB,      GL_BLEND_SRC_ALPHA,
+                          GL_BLEND_DST_ALPHA, GL_BLEND_EQUATION_RGB, GL_BLEND_EQUATION_ALPHA};
+  glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+  glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+  glActiveTexture(GL_TEXTURE0);
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+  glGetIntegerv(GL_SAMPLER_BINDING, &sampler);
+  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+  glGetIntegerv(GL_VIEWPORT, view);
+  glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+  for (int i = 0; i < 6; ++i) glGetIntegerv(modes[i], &blend[i]);
+  for (int i = 0; i < 6; ++i) was[i] = glIsEnabled(caps[i]), glDisable(caps[i]);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glBindSampler(0, 0);
+
+  if (!gFx.vao) {
+    glGenVertexArrays(1, &gFx.vao);
+    gFx.blur = makeProgram(kBlur);
+    gFx.pane = makeProgram(kPane);
+  }
+  const int sizes[3][2] = {{w / 2, h / 2}, {w / 4, h / 4}, {w / 4, h / 4}};
+  if (w != gFx.w || h != gFx.h) {
+    if (gFx.w) glDeleteTextures(3, gFx.tex), glDeleteFramebuffers(3, gFx.fbo);
+    glGenTextures(3, gFx.tex);
+    glGenFramebuffers(3, gFx.fbo);
+    for (int i = 0; i < 3; ++i) {
+      glBindTexture(GL_TEXTURE_2D, gFx.tex[i]);
+      glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, sizes[i][0], sizes[i][1]);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glBindFramebuffer(GL_FRAMEBUFFER, gFx.fbo[i]);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gFx.tex[i], 0);
+    }
+    gFx.w = w, gFx.h = h;
+  }
+  for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i) {}
+  // salin layar ke ukuran 1/2 lalu 1/4
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gFx.fbo[0]);
+  glBlitFramebuffer(0, 0, w, h, 0, 0, w / 2, h / 2, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, gFx.fbo[0]);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gFx.fbo[1]);
+  glBlitFramebuffer(0, 0, w / 2, h / 2, 0, 0, w / 4, h / 4, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+  if (!gFx.blur || !gFx.pane || glGetError() != GL_NO_ERROR) {
+    gFx.failed = true;
+  } else {
+    const auto uniform = [](GLuint id, const char *name) { return glGetUniformLocation(id, name); };
+    glBindVertexArray(gFx.vao);
+    glUseProgram(gFx.blur);
+    glViewport(0, 0, w / 4, h / 4);
+    glUniform4f(uniform(gFx.blur, "uQuad"), -1, -1, 1, 1);
+    glUniform2f(uniform(gFx.blur, "uSize"), w / 4, h / 4);
+    for (int pass = 0; pass < 4; ++pass) {
+      glBindFramebuffer(GL_FRAMEBUFFER, gFx.fbo[1 + (pass + 1) % 2]);
+      glBindTexture(GL_TEXTURE_2D, gFx.tex[1 + pass % 2]);
+      glUniform2f(uniform(gFx.blur, "uStep"), pass % 2 ? 0 : 1.5f / (w / 4), pass % 2 ? 1.5f / (h / 4) : 0);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, w, h);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(gFx.pane);
+    glBindTexture(GL_TEXTURE_2D, gFx.tex[1]);
+    glUniform2f(uniform(gFx.pane, "uScreen"), w, h);
+    glUniform3fv(uniform(gFx.pane, "uColor"), 1, tintColor);
+    for (const Pane &p : gPanes) {
+      const float m = p.unit * 2.5f, bottom = h - p.y - p.h;
+      glUniform4f(uniform(gFx.pane, "uQuad"), (p.x - m) / w * 2 - 1, (bottom - m) / h * 2 - 1,
+                  (p.x + p.w + m) / w * 2 - 1, (bottom + p.h + m) / h * 2 - 1);
+      glUniform4f(uniform(gFx.pane, "uRect"), p.x + p.w / 2, bottom + p.h / 2, p.w / 2, p.h / 2);
+      glUniform4f(uniform(gFx.pane, "uStyle"), p.radius, p.alpha, .82f - .47f * gClarity, p.unit);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+  }
+
+  glUseProgram(program);
+  glBindTexture(GL_TEXTURE_2D, texture);
+  glBindSampler(0, sampler);
+  glActiveTexture(active);
+  glBindVertexArray(vao);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFbo);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
+  glViewport(view[0], view[1], view[2], view[3]);
+  glColorMask(mask[0], mask[1], mask[2], mask[3]);
+  glBlendFuncSeparate(blend[0], blend[1], blend[2], blend[3]);
+  glBlendEquationSeparate(blend[4], blend[5]);
+  for (int i = 0; i < 6; ++i)
+    if (was[i]) glEnable(caps[i]);
+    else glDisable(caps[i]);
+}
+
 struct Theme {
   ImVec4 bg, side, card, text, accent;
 };
@@ -353,7 +533,7 @@ ImU32 col(ImVec4 c, float alpha = 1) {
   c.w *= alpha;
   return ImGui::GetColorU32(c);
 }
-ImVec4 gray() { return mix(theme().text, theme().card, .45f); }
+ImVec4 gray() { return mix(theme().text, theme().card, gGlass ? .24f : .45f); }
 ImVec4 fill() { return mix(theme().card, theme().text, .09f); }
 float luma(const ImVec4 &c) { return c.x * .3f + c.y * .59f + c.z * .11f; }
 ImVec4 inkOn(const ImVec4 &c) { return luma(c) > .6f ? ImVec4(0, 0, 0, 1) : ImVec4(1, 1, 1, 1); }
@@ -361,6 +541,12 @@ ImVec4 hsv(const float *v) {
   ImVec4 c(0, 0, 0, 1);
   ImGui::ColorConvertHSVtoRGB(v[0], v[1], v[2], c.x, c.y, c.z);
   return c;
+}
+
+// Permukaan kartu: padat, atau kaca tipis dengan kilau di tepi.
+void surface(ImDrawList *d, ImVec2 p, ImVec2 q, float rounding) {
+  d->AddRectFilled(p, q, glassOn() ? col(theme().text, .08f) : col(theme().card), rounding);
+  if (glassOn()) d->AddRect(p, q, col(theme().text, .18f), rounding, 0, 1.5f);
 }
 
 void applyTheme() {
@@ -375,10 +561,12 @@ void applyTheme() {
   if (ImFabs(luma(t.accent) - luma(t.bg)) < (plain ? .25f : .1f)) t.accent = plain ? t.text : mix(t.accent, t.text, .5f);
   ImVec4 *c = ImGui::GetStyle().Colors;
   c[ImGuiCol_WindowBg] = c[ImGuiCol_PopupBg] = t.bg;
+  if (glassOn()) c[ImGuiCol_WindowBg].w = 0;
   c[ImGuiCol_ChildBg] = c[ImGuiCol_ScrollbarBg] = c[ImGuiCol_Border] = ImVec4(0, 0, 0, 0);
   c[ImGuiCol_Text] = t.text;
   c[ImGuiCol_TextDisabled] = gray();
-  c[ImGuiCol_FrameBg] = c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_FrameBgActive] = t.card;
+  c[ImGuiCol_FrameBg] = c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_FrameBgActive] =
+      glassOn() ? ImVec4(t.text.x, t.text.y, t.text.z, .08f) : t.card;
   c[ImGuiCol_ScrollbarGrab] = c[ImGuiCol_ScrollbarGrabHovered] = c[ImGuiCol_ScrollbarGrabActive] = fill();
   c[ImGuiCol_TextSelectedBg] = ImVec4(t.accent.x, t.accent.y, t.accent.z, .35f);
   c[ImGuiCol_ResizeGrip] = c[ImGuiCol_ResizeGripHovered] = c[ImGuiCol_ResizeGripActive] = ImVec4(0, 0, 0, 0);
@@ -387,6 +575,7 @@ void applyTheme() {
 void saveTheme() {
   if (FILE *file = std::fopen((gModDir + "/theme.txt").c_str(), "w")) {
     for (const auto &color : gHsv) std::fprintf(file, "%f %f %f ", color[0], color[1], color[2]);
+    std::fprintf(file, "%d %f", gGlass ? 1 : 0, gClarity);
     std::fclose(file);
   }
 }
@@ -472,9 +661,9 @@ bool segmented(const char *const *names, int count, int &current, Spring &thumb,
   const float height = unit() * 1.8f, part = width / count;
   bool changed = false;
   ImDrawList *d = ImGui::GetWindowDrawList();
-  d->AddRectFilled(p, ImVec2(p.x + width, p.y + height), col(theme().card), unit() * .55f);
+  surface(d, p, ImVec2(p.x + width, p.y + height), unit() * .55f);
   const float x = p.x + thumb.to(static_cast<float>(current)) * part;
-  d->AddRectFilled(ImVec2(x + 3, p.y + 3), ImVec2(x + part - 3, p.y + height - 3), col(fill()), unit() * .45f);
+  d->AddRectFilled(ImVec2(x + 3, p.y + 3), ImVec2(x + part - 3, p.y + height - 3), glassOn() ? col(theme().text, .2f) : col(fill()), unit() * .45f);
   for (int i = 0; i < count; ++i) {
     ImGui::SetCursorScreenPos(ImVec2(p.x + part * i, p.y));
     if (tap(names[i], ImVec2(part, height))) current = i, changed = true;
@@ -488,7 +677,7 @@ bool segmented(const char *const *names, int count, int &current, Spring &thumb,
 // Kartu membulat yang bisa digeser dengan jari, lengkap dengan luncuran (momentum).
 void beginCard(const char *id, ImVec2 size) {
   const ImVec2 p = ImGui::GetCursorScreenPos();
-  ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), col(theme().card), unit() * .8f);
+  surface(ImGui::GetWindowDrawList(), p, ImVec2(p.x + size.x, p.y + size.y), unit() * .8f);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(unit() * .7f, unit() * .6f));
   ImGui::BeginChild(id, size, ImGuiChildFlags_AlwaysUseWindowPadding,
                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
@@ -535,35 +724,6 @@ void hairline(float indent) {
 
 void logPage() {
   const float u = unit(), width = ImGui::GetContentRegionAvail().x;
-  // kolom cari dengan ikon kaca pembesar
-  const ImVec2 p = ImGui::GetCursorScreenPos();
-  const float field = u * 1.9f;
-  const bool searching = gFilter[0] != 0;
-  ImDrawList *d = ImGui::GetWindowDrawList();
-  d->AddRectFilled(p, ImVec2(p.x + width, p.y + field), col(theme().card), u * .6f);
-  d->AddCircle(ImVec2(p.x + u * .9f, p.y + field * .46f), u * .3f, col(gray()), 0, 2.5f);
-  d->AddLine(ImVec2(p.x + u * 1.11f, p.y + field * .46f + u * .21f), ImVec2(p.x + u * 1.38f, p.y + field * .46f + u * .48f),
-             col(gray()), 2.5f);
-  ImGui::SetCursorScreenPos(ImVec2(p.x + u * 1.6f, p.y));
-  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(u * .2f, (field - u) / 2));
-  ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
-  ImGui::SetNextItemWidth(width - u * 3.8f);
-  if (ImGui::InputTextWithHint("##search", "Search", gFilter, sizeof(gFilter))) gSet.filter = gFilter;
-  ImGui::PopStyleColor();
-  ImGui::PopStyleVar();
-  if (searching) {
-    ImGui::SetCursorScreenPos(ImVec2(p.x + width - field, p.y));
-    if (tap("erase", ImVec2(field, field))) {
-      gFilter[0] = 0;
-      gSet.filter.clear();
-    }
-    const ImVec2 c(p.x + width - field / 2, p.y + field / 2);
-    d->AddCircleFilled(c, u * .48f, col(gray()));
-    const float r = u * .18f;
-    d->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), col(theme().card), 2.5f);
-    d->AddLine(ImVec2(c.x + r, c.y - r), ImVec2(c.x - r, c.y + r), col(theme().card), 2.5f);
-  }
-  ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + field + u * .5f));
   static const char *levels[] = {"All", "Debug", "Info", "Warn", "Error"};
   static Spring thumb;
   if (segmented(levels, 5, gLevel, thumb, width)) gSet.level = std::string(1, "VDIWE"[gLevel]);
@@ -598,7 +758,7 @@ void logPage() {
   const ImVec2 bar = ImGui::GetCursorScreenPos();
   ImGui::SetCursorScreenPos(ImVec2(bar.x, bar.y + u * .18f));
   if (toggle("live", !gSet.pause)) gSet.pause = !gSet.pause;
-  d = ImGui::GetWindowDrawList();
+  ImDrawList *d = ImGui::GetWindowDrawList();
   d->AddText(ImVec2(bar.x + u * 3.1f, bar.y + u * .45f), col(theme().text), gSet.pause ? "Paused" : "Live");
   d->PushClipRect(bar, ImVec2(bar.x + width - u * 9, bar.y + u * 2), true);
   d->AddText(ImVec2(bar.x + u * 6.6f, bar.y + u * .45f), col(gray()), gViewStatus.c_str());
@@ -664,8 +824,39 @@ void colorSlider(const char *name, float *color, int part) {
   d->AddCircleFilled(knob, u * .42f, col(hsv(color)));
 }
 
+void glassRow(float width) {
+  const float u = unit(), height = u * 2.6f;
+  const ImVec2 p = ImGui::GetCursorScreenPos();
+  ImDrawList *d = ImGui::GetWindowDrawList();
+  surface(d, p, ImVec2(p.x + width, p.y + height), u * .8f);
+  d->AddText(ImVec2(p.x + u * .8f, p.y + u * .8f), col(theme().text), "Liquid Glass");
+  ImGui::SetCursorScreenPos(ImVec2(p.x + u * 6.6f, p.y + u * .52f));
+  if (toggle("glass", gGlass)) {
+    gGlass = !gGlass;
+    applyTheme();
+    saveTheme();
+  }
+  if (gFx.failed) {
+    d->AddText(ImVec2(p.x + u * 10.5f, p.y + u * .8f), col(gray()), "Not supported on this device");
+  } else if (gGlass) {
+    d->AddText(ImVec2(p.x + u * 10.5f, p.y + u * .8f), col(gray()), "Clarity");
+    const float x = p.x + u * 14.5f, wide = width - u * 15.7f, mid = p.y + height / 2;
+    ImGui::SetCursorScreenPos(ImVec2(x, p.y));
+    ImGui::InvisibleButton("clarity", ImVec2(wide, height));
+    if (ImGui::IsItemActive()) gClarity = ImClamp((ImGui::GetIO().MousePos.x - x) / wide, 0.0f, 1.0f);
+    if (ImGui::IsItemDeactivated()) saveTheme();
+    d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide, mid + 4), col(theme().text, .2f), 4);
+    d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide * gClarity, mid + 4), col(theme().accent), 4);
+    d->AddCircleFilled(ImVec2(x + wide * gClarity, mid), u * .6f, col(ImVec4(1, 1, 1, 1)));
+    d->AddCircle(ImVec2(x + wide * gClarity, mid), u * .6f, col(ImVec4(0, 0, 0, .4f)), 0, 1.5f);
+  }
+  ImGui::SetCursorScreenPos(p);
+  ImGui::Dummy(ImVec2(width, height));
+}
+
 void themePage() {
   const float u = unit(), width = ImGui::GetContentRegionAvail().x;
+  glassRow(width);
   static const char *targets[] = {"Accent", "Background"};
   static Spring thumb;
   static int target = 0;
@@ -697,12 +888,6 @@ void themePage() {
     ImGui::GetWindowDrawList()->AddCircleFilled(c, u * .75f, col(swatch));
     ImGui::GetWindowDrawList()->AddCircle(c, u * .75f, col(gray()), 0, 1.5f);
     ImGui::PopID();
-  }
-  if (pill("Reset to black & white", width, 1)) {
-    const float base[2][3] = {{0, 0, 0}, {0, 0, 1}};
-    std::memcpy(gHsv, base, sizeof(gHsv));
-    applyTheme();
-    saveTheme();
   }
 }
 
@@ -758,6 +943,51 @@ void logoButton(float w, float h, std::vector<ImVec4> &rects) {
   ImGui::PopStyleVar();
 }
 
+// Tombol cari di header: dipencet akan melebar ke kiri dan berganti warna.
+float searchPill(ImVec2 right, float maxWidth) {
+  static Spring grow;
+  static bool open = false, focus = false;
+  if (gFilter[0]) open = true;
+  const float u = unit(), h = u * 2;
+  const float width = h + (maxWidth - h) * ImClamp(grow.to(open ? 1.0f : 0.0f), 0.0f, 1.03f);
+  const ImVec2 p(right.x - width, right.y - h / 2), q(right.x, right.y + h / 2);
+  const ImVec4 back = open ? theme().accent : fill(), ink = open ? inkOn(theme().accent) : theme().text;
+  ImDrawList *d = ImGui::GetWindowDrawList();
+  d->AddRectFilled(p, q, col(back), h / 2);
+  const ImVec2 c(p.x + h * .46f, p.y + h * .46f);
+  d->AddCircle(c, u * .32f, col(ink), 0, u * .11f);
+  d->AddLine(ImVec2(c.x + u * .23f, c.y + u * .23f), ImVec2(c.x + u * .5f, c.y + u * .5f), col(ink), u * .11f);
+  if (open && width > u * 7) {
+    ImGui::SetCursorScreenPos(ImVec2(p.x + h, p.y));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, (h - u) / 2));
+    for (int slot : {ImGuiCol_FrameBg, ImGuiCol_FrameBgHovered, ImGuiCol_FrameBgActive})
+      ImGui::PushStyleColor(slot, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Text, ink);
+    ImGui::PushStyleColor(ImGuiCol_TextDisabled, mix(ink, back, .35f));
+    ImGui::SetNextItemWidth(width - h * 2);
+    if (focus) ImGui::SetKeyboardFocusHere(), focus = false;
+    if (ImGui::InputTextWithHint("##search", "Search", gFilter, sizeof(gFilter))) gSet.filter = gFilter;
+    ImGui::PopStyleColor(5);
+    ImGui::PopStyleVar();
+    // silang: hapus pencarian lalu menciut lagi
+    ImGui::SetCursorScreenPos(ImVec2(q.x - h, p.y));
+    if (tap("closeSearch", ImVec2(h, h))) {
+      gFilter[0] = 0;
+      gSet.filter.clear();
+      open = false;
+    }
+    const ImVec2 x(q.x - h / 2, right.y);
+    const float r = u * .22f;
+    d->AddLine(ImVec2(x.x - r, x.y - r), ImVec2(x.x + r, x.y + r), col(ink), u * .11f);
+    d->AddLine(ImVec2(x.x + r, x.y - r), ImVec2(x.x - r, x.y + r), col(ink), u * .11f);
+  }
+  if (!open) {
+    ImGui::SetCursorScreenPos(p);
+    if (tap("openSearch", ImVec2(width, h))) open = focus = true;
+  }
+  return p.x;
+}
+
 void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   static ImVec2 position(-1, -1);
   static int current = 0;
@@ -772,17 +1002,19 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   ImGui::Begin("##logdeck", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar);
   if (gOpen) addRect(rects);
 
-  const float u = unit(), side = u * 8.4f, top = u * 3.4f, row = u * 2.4f, gap = u * .25f;
+  const float u = unit(), side = u * 8.4f, top = u * 3.4f, head = u * 4.1f, row = u * 2.4f, gap = u * .25f;
   const ImVec2 p = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
   const float rounding = ImGui::GetStyle().WindowRounding;
   // bayangan lembut di belakang jendela
-  for (int i = 1; i <= 8; ++i) {
+  if (glassOn()) gPanes.push_back({p.x, p.y, size.x, size.y, rounding, alpha, u});
+  for (int i = 1; i <= 8 && !glassOn(); ++i) {
     const float g = u * .12f * i;
     ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(p.x - g, p.y - g + u * .3f), ImVec2(p.x + size.x + g, p.y + size.y + g + u * .3f),
                                                   col(ImVec4(0, 0, 0, 1), .045f), rounding + g);
   }
   ImDrawList *d = ImGui::GetWindowDrawList();
-  d->AddRectFilled(p, ImVec2(p.x + side, p.y + size.y), col(theme().side), rounding, ImDrawFlags_RoundCornersLeft);
+  d->AddRectFilled(p, ImVec2(p.x + side, p.y + size.y), glassOn() ? col(theme().bg, .28f) : col(theme().side), rounding,
+                   ImDrawFlags_RoundCornersLeft);
 
   const auto move = [&](const char *id, ImVec2 at, ImVec2 area) {
     ImGui::SetCursorScreenPos(at);
@@ -808,11 +1040,28 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
     d->AddText(ImVec2(at.x + u * 2.7f, at.y + (row - u) / 2), col(i == current ? inkOn(theme().accent) : theme().text), names[i]);
   }
 
-  // judul besar + tombol tutup bulat
-  move("drag2", ImVec2(p.x + side, p.y), ImVec2(size.x - side - u * 3, top));
+  // toolbar atas: judul, cari / reset, tombol tutup
+  surface(d, ImVec2(p.x + side + u * .6f, p.y + u * .55f), ImVec2(p.x + size.x - u * .6f, p.y + u * 3.55f), u * .9f);
   ImFont *big = gBig ? gBig : ImGui::GetFont();
-  boldText(d, big, u * 1.55f, ImVec2(p.x + side + u, p.y + u * .95f), col(theme().text), names[current]);
-  const ImVec2 c(p.x + size.x - u * 1.7f, p.y + u * 1.7f);
+  const float titleEnd = p.x + side + u * 1.4f + big->CalcTextSizeA(u * 1.55f, FLT_MAX, 0, names[current]).x;
+  const ImVec2 c(p.x + size.x - u * 2.0f, p.y + u * 2.05f), right(c.x - u * 1.25f, c.y);
+  float left = c.x - u;
+  if (current == 0) {
+    std::lock_guard<std::mutex> lock(gMutex);
+    left = searchPill(right, ImMin(u * 18, right.x - titleEnd - u));
+  }
+  if (current == 2) {
+    left = right.x - u * 4.5f;
+    ImGui::SetCursorScreenPos(ImVec2(left, c.y - u * .95f));
+    if (pill("Reset", u * 4.5f, 2)) {
+      const float base[2][3] = {{0, 0, 0}, {0, 0, 1}};
+      std::memcpy(gHsv, base, sizeof(gHsv));
+      applyTheme();
+      saveTheme();
+    }
+  }
+  move("drag2", ImVec2(p.x + side, p.y), ImVec2(left - p.x - side, head));
+  boldText(d, big, u * 1.55f, ImVec2(p.x + side + u * 1.4f, p.y + u * 1.27f), col(theme().text), names[current]);
   ImGui::SetCursorScreenPos(ImVec2(c.x - u, c.y - u));
   if (tap("close", ImVec2(u * 2, u * 2))) gOpen = false;
   d->AddCircleFilled(c, u * .75f, col(fill(), ImGui::IsItemActive() ? .5f : 1));
@@ -822,10 +1071,10 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
 
   // halaman: meluncur masuk dari kanan sambil memudar
   const float t = slide.to(1);
-  ImGui::SetCursorScreenPos(ImVec2(p.x + side + u + (1 - t) * u * 5, p.y + top));
+  ImGui::SetCursorScreenPos(ImVec2(p.x + side + u + (1 - t) * u * 5, p.y + head));
   ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha * ImClamp(t, 0.0f, 1.0f));
   ImGui::PushID(current);
-  ImGui::BeginChild("page", ImVec2(size.x - side - u * 2, size.y - top - u * .7f), ImGuiChildFlags_None,
+  ImGui::BeginChild("page", ImVec2(size.x - side - u * 2, size.y - head - u * .7f), ImGuiChildFlags_None,
                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
   {
     std::lock_guard<std::mutex> lock(gMutex);
@@ -842,6 +1091,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
 
 void buildUi(float w, float h) {
   std::vector<ImVec4> rects;
+  gPanes.clear();
   logoButton(w, h, rects);
   static Spring anim;
   const float a = anim.to(gOpen ? 1.0f : 0.0f);
@@ -880,10 +1130,12 @@ void setupLook(float h) {
   style.ItemSpacing = ImVec2(size * .4f, size * .4f);
   style.ScrollbarSize = size * .25f;
   if (FILE *file = std::fopen((gModDir + "/theme.txt").c_str(), "r")) {
-    float v[6];
-    if (std::fscanf(file, "%f %f %f %f %f %f", v, v + 1, v + 2, v + 3, v + 4, v + 5) == 6 &&
-        std::all_of(v, v + 6, [](float x) { return x >= 0 && x <= 1; }))
+    float v[8] = {};
+    const int n = std::fscanf(file, "%f %f %f %f %f %f %f %f", v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7);
+    if (n >= 6 && std::all_of(v, v + 8, [](float x) { return x >= 0 && x <= 1; })) {
       std::memcpy(gHsv, v, sizeof(gHsv));
+      if (n == 8) gGlass = v[6] > .5f, gClarity = v[7];
+    }
     std::fclose(file);
   }
   applyTheme();
@@ -899,6 +1151,7 @@ void render(EGLDisplay display, EGLSurface surface) {
     ImGui::SetCurrentContext(ImGui::CreateContext());
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
+    gFx = GlassFx{}; // objek GL lama ikut hilang bersama konteksnya
     setupLook(static_cast<float>(h));
     ImGui_ImplOpenGL3_Init("#version 300 es");
     gContext = context;
@@ -917,6 +1170,9 @@ void render(EGLDisplay display, EGLSurface surface) {
   GLint framebuffer = 0;
   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &framebuffer);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+  const bool glass = glassOn();
+  drawGlass(w, h, &theme().bg.x);
+  if (glass && gFx.failed) applyTheme(); // mulai frame berikutnya pakai warna padat
   ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
 }
