@@ -562,6 +562,21 @@ struct Pane {
 std::vector<Pane> gPanes, gTopPanes; // hanya thread render; gTopPanes = kaca popup
 bool gGlass = true;
 float gClarity = .5f;
+float gGlassHsv[3] = {.58f, .75f, 1}, gTint = 0;
+bool gRainbow = false;
+int gFont = 0, gTextStyle = 0;
+float gTextSpeed = 1;
+struct FontChoice {
+  const char *name, *path;
+  ImFont *normal = nullptr, *big = nullptr;
+};
+FontChoice gFonts[] = {{"Roboto", "/system/fonts/Roboto-Regular.ttf"},
+                       {"Serif", "/system/fonts/NotoSerif-Regular.ttf"},
+                       {"Mono", "/system/fonts/DroidSansMono.ttf"},
+                       {"Casual", "/system/fonts/ComingSoon.ttf"},
+                       {"Cursive", "/system/fonts/DancingScript-Regular.ttf"},
+                       {"Caps", "/system/fonts/CarroisGothicSC-Regular.ttf"},
+                       {"Custom", nullptr}};
 struct GlassFx {
   GLuint blur = 0, pane = 0, vao = 0, fbo[3] = {}, tex[3] = {};
   int w = 0, h = 0;
@@ -593,6 +608,7 @@ uniform sampler2D uTex;
 uniform vec2 uScreen;
 uniform vec4 uRect, uStyle; // pusat+setengah ukuran; radius, alpha, tint, unit
 uniform vec3 uColor;
+uniform vec4 uRim;
 out vec4 o;
 float box(vec2 p) {
   vec2 q = abs(p) - uRect.zw + uStyle.x;
@@ -607,7 +623,7 @@ void main() {
   vec3 c = texture(uTex, (gl_FragCoord.xy - n * edge * edge * u * 2.2) / uScreen).rgb;
   c = mix(vec3(dot(c, vec3(.3, .59, .11))), c, 1.4);
   c = mix(c, uColor, uStyle.z);
-  c += smoothstep(-2.5, -.5, d) * (.15 + .45 * abs(dot(n, vec2(-.6, .8)))) + edge * edge * .07;
+  c += (smoothstep(-2.5, -.5, d) * (.15 + .45 * abs(dot(n, vec2(-.6, .8)))) + edge * edge * .07) * mix(vec3(1), uRim.rgb * 1.5, uRim.a);
   float inside = clamp(.5 - d, 0., 1.);
   float shadow = .35 * exp(-max(d, 0.) / (u * .6)) * (1. - inside);
   o = vec4(c * inside, inside + shadow) * uStyle.y;
@@ -632,7 +648,7 @@ GLuint makeProgram(const char *fragment) {
   return 0;
 }
 
-void drawGlass(int w, int h, const float *tintColor, const std::vector<Pane> &panes) {
+void drawGlass(int w, int h, const float *tintColor, const float *rim, const std::vector<Pane> &panes) {
   if (!glassOn() || panes.empty()) return;
   // state GL milik game disimpan dulu, dikembalikan di akhir
   GLint program, active, texture, sampler, vao, drawFbo, readFbo, view[4], blend[6];
@@ -709,6 +725,7 @@ void drawGlass(int w, int h, const float *tintColor, const std::vector<Pane> &pa
     glBindTexture(GL_TEXTURE_2D, gFx.tex[1]);
     glUniform2f(uniform(gFx.pane, "uScreen"), w, h);
     glUniform3fv(uniform(gFx.pane, "uColor"), 1, tintColor);
+    glUniform4fv(uniform(gFx.pane, "uRim"), 1, rim);
     for (const Pane &p : panes) {
       const float m = p.unit * 2.5f, bottom = h - p.y - p.h;
       glUniform4f(uniform(gFx.pane, "uQuad"), (p.x - m) / w * 2 - 1, (bottom - m) / h * 2 - 1,
@@ -820,6 +837,28 @@ void saveTheme() {
     std::fprintf(file, "%d %f", gGlass ? 1 : 0, gClarity);
     std::fclose(file);
   }
+}
+
+void saveStyle() {
+  if (FILE *file = std::fopen((gModDir + "/style.txt").c_str(), "w")) {
+    std::fprintf(file, "%d %d %f %f %f %f %f %d", gFont, gTextStyle, gTextSpeed, gGlassHsv[0], gGlassHsv[1], gGlassHsv[2],
+                 gTint, gRainbow ? 1 : 0);
+    std::fclose(file);
+  }
+}
+
+void loadStyle() {
+  FILE *file = std::fopen((gModDir + "/style.txt").c_str(), "r");
+  if (!file) return;
+  int font = 0, style = 0, rainbow = 0;
+  float v[5] = {};
+  if (std::fscanf(file, "%d %d %f %f %f %f %f %d", &font, &style, v, v + 1, v + 2, v + 3, v + 4, &rainbow) == 8 &&
+      font >= 0 && font < 7 && style >= 0 && style < 6 && v[0] >= .5f && v[0] <= 2 &&
+      std::all_of(v + 1, v + 5, [](float x) { return x >= 0 && x <= 1; })) {
+    gFont = font, gTextStyle = style, gTextSpeed = v[0], gTint = v[4], gRainbow = rainbow == 1;
+    std::memcpy(gGlassHsv, v + 1, sizeof(gGlassHsv));
+  }
+  std::fclose(file);
 }
 
 // ---------- Floating button ----------
@@ -1085,10 +1124,33 @@ float stagger(float time, int i) {
   return 1 - (1 - t) * (1 - t) * (1 - t);
 }
 
-// Efek diketik: huruf keluar satu-satu (teks ASCII).
-std::string typed(const std::string &text, float time, float delay) {
-  const float n = ImMax(time - delay, 0.0f) * 28;
-  return text.substr(0, static_cast<size_t>(ImMin(n, static_cast<float>(text.size()))));
+// Pegas: melewati target sedikit lalu diam.
+float settle(float x) {
+  if (x <= 0) return 0;
+  return x >= 1 ? 1 : 1 - std::exp(-7 * x) * ImCos(6 * x);
+}
+
+// Teks dianimasikan per huruf. 0 ketik, 1 pudar, 2 pantul, 3 geser, 4 gelombang, 5 mati.
+void animText(ImDrawList *d, ImVec2 p, ImU32 color, const std::string &text, float time, ImFont *font = nullptr,
+              float size = 0, bool bold = false) {
+  if (!font) font = ImGui::GetFont(), size = ImGui::GetFontSize();
+  const float alpha = static_cast<float>(color >> IM_COL32_A_SHIFT);
+  int i = 0;
+  for (size_t at = 0, next; at < text.size(); at = next, ++i) {
+    for (next = at + 1; next < text.size() && (text[next] & 0xC0) == 0x80;) ++next;
+    const std::string c = text.substr(at, next - at);
+    const float t = gTextStyle == 5 ? 1 : ImClamp((time * gTextSpeed - i * .045f) / .3f, 0.0f, 1.0f);
+    float a = t, x = 0, y = 0;
+    if (gTextStyle == 0) a = t > 0;
+    if (gTextStyle == 2) y = (settle(t) - 1) * size * .9f, a = ImMin(t * 3, 1.0f);
+    if (gTextStyle == 3) x = (1 - settle(t)) * size;
+    if (gTextStyle == 4) y = ImSin(time * 5 * gTextSpeed - i * .6f) * size * .09f;
+    const ImU32 ink = (color & ~IM_COL32_A_MASK) | (static_cast<ImU32>(alpha * a) << IM_COL32_A_SHIFT);
+    const ImVec2 q(p.x + x, p.y + y);
+    d->AddText(font, size, q, ink, c.c_str());
+    if (bold) d->AddText(font, size, ImVec2(q.x + size * .035f, q.y), ink, c.c_str());
+    p.x += font->CalcTextSizeA(size, FLT_MAX, 0, c.c_str()).x;
+  }
 }
 
 void logPage() {
@@ -1376,13 +1438,31 @@ bool swatchRow(float *color, float width) {
   return picked;
 }
 
+void valueSlider(const char *id, float &value, float width);
+
+void glassColorCard(float width) {
+  const float u = unit();
+  ImGui::TextDisabled("Glass color  %d%%", static_cast<int>(gTint * 100 + .5f));
+  ImGui::PushID("glassColor");
+  if (swatchRow(gGlassHsv, width)) gTint = ImMax(gTint, .65f), gRainbow = false, saveStyle();
+  valueSlider("tint", gTint, width);
+  if (ImGui::IsItemDeactivated()) saveStyle();
+  const ImVec2 row = ImGui::GetCursorScreenPos();
+  if (toggle("rainbow", gRainbow)) gRainbow = !gRainbow, gTint = ImMax(gTint, .65f), saveStyle();
+  ImGui::GetWindowDrawList()->AddText(ImVec2(row.x + u * 3.2f, row.y + u * .28f), col(theme().text), "Rainbow");
+  ImGui::PopID();
+}
+
 void themePage() {
   const float width = ImGui::GetContentRegionAvail().x;
-  const bool glassHit = match("liquid glass clarity", 2);
+  const bool glassHit = match("liquid glass color clarity tint rainbow warna", 2);
   const bool pickHit = match("accent background hue saturation brightness color", 2);
   const bool swatchHit = match("color palette white gray black red orange yellow green cyan blue purple", 2);
   if (!glassHit && !pickHit && !swatchHit) ImGui::TextDisabled("No results.");
-  if (glassHit) glassRow(width);
+  if (glassHit) {
+    glassRow(width);
+    if (gGlass && !gFx.failed) glassColorCard(width);
+  }
   static const char *targets[] = {"Accent", "Background"};
   static Spring thumb;
   static int target = 0;
@@ -1485,12 +1565,62 @@ void colorSettings(float width) {
   ImGui::Dummy(ImVec2(0, unit() * .5f));
 }
 
+void textSettings(float width) {
+  const float u = unit();
+  static float time = 0;
+  time += ImGui::GetIO().DeltaTime;
+  if (time > 4) time = 0;
+  ImGui::TextDisabled("Text & font");
+  ImDrawList *d = ImGui::GetWindowDrawList();
+  const ImVec2 box = ImGui::GetCursorScreenPos();
+  if (tap("textPreview", ImVec2(width, u * 4.8f))) time = 0;
+  d->AddRectFilled(box, ImVec2(box.x + width, box.y + u * 4.8f), col(theme().text, .07f), u * .8f);
+  d->AddText(ImVec2(box.x + u * .8f, box.y + u * .4f), col(gray()), "Preview (tap to replay)");
+  animText(d, ImVec2(box.x + u * .8f, box.y + u * 1.6f), col(theme().accent), "LogDeck", time, gBig ? gBig : ImGui::GetFont(),
+           u * 1.55f, true);
+  animText(d, ImVec2(box.x + u * .8f, box.y + u * 3.4f), col(theme().text), "Halo bro, teks 12345", time - .3f);
+
+  ImGui::TextDisabled("Font");
+  const ImVec2 p = ImGui::GetCursorScreenPos();
+  const float cell = width / 4, high = u * 2.2f;
+  int n = 0;
+  for (int i = 0; i < 7; ++i) {
+    if (!gFonts[i].normal) continue;
+    const ImVec2 at(p.x + cell * (n % 4), p.y + high * (n / 4));
+    ++n;
+    ImGui::SetCursorScreenPos(at);
+    ImGui::PushID(i);
+    if (tap("font", ImVec2(cell, high))) gFont = i, time = 0, gMenuTime = 0, saveStyle();
+    static Spring pick[7];
+    const float on = pick[i].to(gFont == i ? 1.0f : 0.0f), in = 4 - 2 * on;
+    frost(d, ImVec2(at.x + in, at.y + in), ImVec2(at.x + cell - in, at.y + high - in), u * .6f,
+          mix(theme().text, theme().accent, ImClamp(on, 0.0f, 1.0f)), .1f + .25f * ImClamp(on, 0.0f, 1.0f));
+    d->AddText(gFonts[i].normal, u, ImVec2(at.x + u * .6f, at.y + (high - u) / 2), col(theme().text), gFonts[i].name);
+    ImGui::PopID();
+  }
+  ImGui::SetCursorScreenPos(p);
+  ImGui::Dummy(ImVec2(width, high * ((n + 3) / 4)));
+  if (!gFonts[6].normal) ImGui::TextDisabled("Custom: Download/logdeck.ttf, then restart.");
+
+  ImGui::TextDisabled("Text animation");
+  static const char *styles[] = {"Type", "Fade", "Bounce", "Slide", "Wave", "Off"};
+  static Spring thumb;
+  if (segmented(styles, 6, gTextStyle, thumb, width)) time = 0, gMenuTime = 0, saveStyle();
+  ImGui::TextDisabled("Speed  %d%%", static_cast<int>(gTextSpeed * 100 + .5f));
+  float speed = (gTextSpeed - .5f) / 1.5f;
+  valueSlider("textSpeed", speed, width);
+  gTextSpeed = .5f + speed * 1.5f;
+  if (ImGui::IsItemDeactivated()) saveStyle();
+}
+
 void settingsPage() {
   const float u = unit(), width = ImGui::GetContentRegionAvail().x;
   const bool buttonHit = match("floating button pause menu transparency opacity size shape circle rounded square pill preview", 3);
   const bool colorHit = match("floating button colors yes no hue saturation brightness reset", 3);
   const bool panelHit = match("panel size width height edit resize", 3), uiHit = match("ui size scale zoom", 3);
-  if (!buttonHit && !colorHit && !panelHit && !uiHit) ImGui::TextDisabled("No results.");
+  const bool textHit = match("text font animation style speed preview teks huruf", 3);
+  if (!buttonHit && !colorHit && !panelHit && !uiHit && !textHit) ImGui::TextDisabled("No results.");
+  if (textHit) textSettings(width);
   if (buttonHit) floatingButtonSettings(width);
   if (colorHit) colorSettings(width);
   if (panelHit) {
@@ -1616,7 +1746,8 @@ void drawToast(float w) {
   if (glassOn()) gPanes.push_back({p.x, p.y, wide, high, high / 2, 1, u});
   frost(d, p, ImVec2(p.x + wide, p.y + high), high / 2, glassOn() ? theme().text : theme().card, glassOn() ? .08f : 1);
   d->AddCircleFilled(ImVec2(p.x + u, p.y + high / 2), u * .28f, col(rgb(name.find(" error: ") == std::string::npos ? 0x30D158 : 0xFF453A)));
-  d->AddText(ImVec2(p.x + u * 1.8f, p.y + (high - u) / 2), col(theme().text), typed(name, 4.5f - left, .15f).c_str());
+  d->AddText(ImVec2(p.x + u * 1.8f, p.y + (high - u) / 2), col(theme().text), "");
+  animText(d, ImVec2(p.x + u * 1.8f, p.y + (high - u) / 2), col(theme().text), name, 4.35f - left);
 }
 
 // Gear: berputar sekali saat dipencet, lalu pelan selama halaman Settings terbuka.
@@ -1767,6 +1898,9 @@ float searchPill(ImVec2 right, float maxWidth, int page) {
 int gConfirm = 0; // halaman yang mau di-reset: 2 Theme, 3 Settings
 
 void resetPage(int page) {
+  if (page == 2) gTint = 0, gRainbow = false;
+  else gFont = gTextStyle = 0, gTextSpeed = 1;
+  saveStyle();
   if (page == 2) {
     const float base[2][3] = {{0, 0, 0}, {0, 0, 1}};
     std::memcpy(gHsv, base, sizeof(gHsv));
@@ -1867,22 +2001,20 @@ float backOut(float t) {
   return 1 + 1.9f * x * x * x + .9f * x * x;
 }
 
-// t 0..1: bulat dari floating button -> melebar -> meninggi. Ditutup = kebalikannya.
+// t 0..1: bulat di tombol -> geser ke tengah sambil melebar. Ditutup = kebalikannya.
 Morph morph(ImVec2 p, ImVec2 size, float rounding, float t) {
   const ImVec2 end(p.x + size.x / 2, p.y + size.y / 2);
   const ImVec2 from = gButtonCenter.x < 0 ? end : gButtonCenter;
   const float start = gButtonDiameter > 0 ? gButtonDiameter : unit() * 3;
-  const float circle = ImLerp(start, start * 1.35f, smooth(t / .25f));
-  const float wide = ImLerp(circle, size.x, backOut((t - .22f) / .58f));
-  const float tall = ImLerp(circle, size.y, backOut((t - .45f) / .55f));
-  const float move = smooth((t - .08f) / .65f);
+  const float move = smooth(t / .8f), open = smooth((t - .2f) / .8f);
+  const float wide = ImLerp(start, size.x, open), tall = ImLerp(start, size.y, open);
   const ImVec2 c(ImLerp(from.x, end.x, move), ImLerp(from.y, end.y, move));
   Morph m;
   m.min = ImVec2(c.x - wide / 2, c.y - tall / 2);
   m.max = ImVec2(c.x + wide / 2, c.y + tall / 2);
-  m.radius = ImLerp(ImMin(wide, tall) / 2, rounding, smooth((t - .45f) / .45f));
+  m.radius = ImLerp(ImMin(wide, tall) / 2, rounding, smooth((t - .35f) / .6f));
   m.alpha = ImClamp(t * 8, 0.0f, 1.0f);
-  m.content = ImClamp((t - .72f) / .28f, 0.0f, 1.0f);
+  m.content = ImClamp((t - .7f) / .3f, 0.0f, 1.0f);
   return m;
 }
 
@@ -1905,6 +2037,8 @@ const Feature kFeatures[] = {
     {3, "Button colors", "button colors yes no warna tombol", "colors yes no"},
     {3, "Panel size", "panel size edit resize ukuran", "panel size"},
     {3, "UI size", "ui size scale zoom ukuran", "ui size"},
+    {2, "Glass color", "liquid glass color warna tint rainbow", "glass color"},
+    {3, "Text & font", "text font animation teks huruf animasi", "text font"},
     {4, "Mod popup", "popup notification notifikasi mod", ""},
 };
 
@@ -1959,7 +2093,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   if (position.x < 0) position = ImVec2(w * 0.17f, h * 0.05f);
   ImGui::SetNextWindowPos(position);
   static Spring wide{gSize[0]}, tall{gSize[1]};
-  const ImVec2 want(ImMin(ImMax(w * wide.to(gSize[0]), ImGui::GetFontSize() * 26), w), ImMin(ImMax(h * tall.to(gSize[1]), ImGui::GetFontSize() * 17), h));
+  const ImVec2 want(ImMin(ImMax(w * wide.to(gSize[0]), ImGui::GetFontSize() * 26), w), ImMin(ImMax(h * tall.to(gSize[1]), ImGui::GetFontSize() * 18.5f), h));
   // hanya saat ukuran berubah: jaga panel tetap di dalam layar
   if (ImFabs(wide.v) > .001f || ImFabs(tall.v) > .001f) {
     position.x = ImClamp(position.x, 0.0f, ImMax(w - want.x, 0.0f));
@@ -1971,7 +2105,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
   ImGui::Begin("##logdeck", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
 
-  const float u = unit(), side = u * 8.4f, top = u * 3.4f, head = u * 4.1f, row = u * 2.4f, gap = u * .25f;
+  const float u = unit(), side = u * 8.4f, top = u * 4.4f, head = u * 4.1f, row = u * 2.4f, gap = u * .25f;
   const ImVec2 p = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
   const float rounding = ImGui::GetStyle().WindowRounding;
   const Morph m = morph(p, size, rounding, anim);
@@ -2000,7 +2134,8 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   const float alpha = ImMax(m.content, .01f);
   ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
   ImGui::PushClipRect(m.min, m.max, true);
-  surface(d, ImVec2(p.x + u * .55f, p.y + u * .55f), ImVec2(p.x + side, p.y + size.y - u * .6f), u * .9f);
+  surface(d, ImVec2(p.x + u * .55f, p.y + u * .55f), ImVec2(p.x + side, p.y + u * 3.55f), u * .9f); // judul
+  surface(d, ImVec2(p.x + u * .55f, p.y + head), ImVec2(p.x + side, p.y + size.y - u * .6f), u * .9f); // menu
 
   const auto move = [&](const char *id, ImVec2 at, ImVec2 area) {
     ImGui::SetCursorScreenPos(at);
@@ -2012,7 +2147,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   };
   move("drag1", p, ImVec2(side, top));
   drawLogo(d, ImVec2(p.x + u * 1.25f, p.y + u * 1.2f), u * 1.7f);
-  boldText(d, ImGui::GetFont(), u, ImVec2(p.x + u * 3.45f, p.y + u * 1.55f), col(theme().text), typed("LogDeck", gMenuTime, 0).c_str());
+  animText(d, ImVec2(p.x + u * 3.45f, p.y + u * 1.55f), col(theme().text), "LogDeck", gMenuTime, ImGui::GetFont(), u, true);
 
   // menu samping
   const char *names[] = {"Logs", "Script", "Theme", "Settings", "Mods"};
@@ -2028,7 +2163,9 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ImMax(show, .01f));
     drawIcon(d, i, ImVec2(at.x + u * .4f + shift, at.y + (row - u * 1.6f) / 2), u * 1.6f, i == current);
     d->AddText(ImVec2(at.x + u * 2.5f, at.y + (row - u) / 2), col(i == current && !glassOn() ? inkOn(theme().accent) : theme().text),
-               typed(names[i], gMenuTime, .1f + .09f * i).c_str());
+               "");
+    animText(d, ImVec2(at.x + u * 2.5f, at.y + (row - u) / 2), col(i == current && !glassOn() ? inkOn(theme().accent) : theme().text),
+             names[i], gMenuTime - .1f - .09f * i);
     ImGui::PopStyleVar();
   }
 
@@ -2055,7 +2192,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   }
   move("drag2", ImVec2(p.x + side, p.y), ImVec2(ImMax(left - p.x - side, u), head));
   const float seen = ImClamp((left - titleEnd) / u + 1, 0.0f, 1.0f); // judul memudar, tidak hilang mendadak
-  boldText(d, big, u * 1.55f, ImVec2(p.x + side + u * 1.4f, p.y + u * 1.27f), col(theme().text, seen), typed(names[current], gPageTime, .05f).c_str());
+  animText(d, ImVec2(p.x + side + u * 1.4f, p.y + u * 1.27f), col(theme().text, seen), names[current], gPageTime - .05f, big, u * 1.55f, true);
   ImGui::SetCursorScreenPos(ImVec2(c.x - u, c.y - u));
   if (tap("close", ImVec2(u * 2, u * 2))) gOpen = false;
   frost(d, ImVec2(c.x - u, c.y - u), ImVec2(c.x + u, c.y + u), u, theme().text, ImGui::IsItemActive() ? .3f : .12f);
@@ -2102,7 +2239,7 @@ void buildUi(float w, float h) {
   updateScreenState();
   static float anim = 0; // 0 tertutup, 1 terbuka penuh
   const float dt = ImMin(ImGui::GetIO().DeltaTime, 1.0f / 30);
-  anim = ImClamp(anim + (gOpen ? dt / .65f : -dt / .45f), 0.0f, 1.0f);
+  anim = ImClamp(anim + (gOpen ? dt / .45f : -dt / .35f), 0.0f, 1.0f);
   if (!gOpen && anim <= 0) logoButton(w, h, rects); // disembunyikan selama menu terbuka
   if (gOpen || anim > 0) mainWindow(w, h, anim, rects);
   confirmDialog(w, h, rects);
@@ -2127,18 +2264,28 @@ void buildUi(float w, float h) {
 void setupLook(float h) {
   ImGuiIO &io = ImGui::GetIO();
   const float size = h / 30.0f;
-  ImFont *font = nullptr;
   gBig = nullptr;
-  for (const char *path : {"/system/fonts/Roboto-Regular.ttf", "/system/fonts/DroidSans.ttf"}) {
-    if (access(path, R_OK) == 0) font = io.Fonts->AddFontFromFileTTF(path, size);
-    if (font) gBig = io.Fonts->AddFontFromFileTTF(path, size * 1.55f);
-    if (font) break;
+  for (auto &f : gFonts) {
+    f.normal = f.big = nullptr;
+    std::string path = f.path ? f.path : "/storage/emulated/0/Download/logdeck.ttf";
+    if (!f.path && access(path.c_str(), R_OK) != 0) path = gModDir + "/font.ttf";
+    if (&f == gFonts && access(path.c_str(), R_OK) != 0) path = "/system/fonts/DroidSans.ttf";
+    FILE *file = std::fopen(path.c_str(), "rb");
+    if (!file) continue;
+    unsigned char m[4] = {};
+    const bool valid = std::fread(m, 1, 4, file) == 4 &&
+                       (!std::memcmp(m, "\0\1\0\0", 4) || !std::memcmp(m, "OTTO", 4) || !std::memcmp(m, "true", 4));
+    std::fclose(file);
+    if (!valid) continue;
+    f.normal = io.Fonts->AddFontFromFileTTF(path.c_str(), size);
+    f.big = io.Fonts->AddFontFromFileTTF(path.c_str(), size * 1.55f);
   }
-  if (!font) {
+  if (!gFonts[0].normal) {
     ImFontConfig fallback;
     fallback.SizePixels = size;
-    io.Fonts->AddFontDefault(&fallback);
+    gFonts[0].normal = io.Fonts->AddFontDefault(&fallback);
   }
+  loadStyle();
 
   ImGui::StyleColorsDark();
   io.ConfigDebugHighlightIdConflicts = false;
@@ -2169,6 +2316,17 @@ void setupLook(float h) {
   applyTheme();
 }
 
+// Warna kaca: dicampur ke latar, digelapkan/diterangkan supaya teks tetap terbaca.
+void paintGlass(int w, int h, const std::vector<Pane> &panes) {
+  float v[3] = {gGlassHsv[0], gGlassHsv[1], gGlassHsv[2]};
+  if (gRainbow) v[0] = ImFmod(static_cast<float>(ImGui::GetTime()) * .08f, 1.0f);
+  const ImVec4 c = hsv(v);
+  const ImVec4 shade = theme().text.x > .5f ? ImVec4(c.x * .55f, c.y * .55f, c.z * .55f, 1) : mix(c, ImVec4(1, 1, 1, 1), .45f);
+  const ImVec4 base = mix(theme().bg, shade, gTint);
+  const float rim[4] = {c.x, c.y, c.z, gTint};
+  drawGlass(w, h, &base.x, rim, panes);
+}
+
 // Popup digambar setelah UI lain, supaya kacanya ikut memburamkan panel di belakangnya.
 void drawFrame(int w, int h) {
   ImDrawData *all = ImGui::GetDrawData();
@@ -2178,13 +2336,13 @@ void drawFrame(int w, int h) {
   ImDrawData under = *all;
   under.CmdLists.resize(split);
   under.CmdListsCount = split;
-  drawGlass(w, h, &theme().bg.x, gPanes);
+  paintGlass(w, h, gPanes);
   ImGui_ImplOpenGL3_RenderDrawData(&under);
   if (split == all->CmdListsCount) return;
   ImDrawData over = *all;
   over.CmdLists.erase(over.CmdLists.begin(), over.CmdLists.begin() + split);
   over.CmdListsCount = over.CmdLists.Size;
-  drawGlass(w, h, &theme().bg.x, gTopPanes);
+  paintGlass(w, h, gTopPanes);
   ImGui_ImplOpenGL3_RenderDrawData(&over);
 }
 
@@ -2211,6 +2369,9 @@ void render(EGLDisplay display, EGLSurface surface) {
   last = now;
   feedInput(io);
   io.FontGlobalScale = gSize[2];
+  const FontChoice &font = gFonts[gFonts[gFont].normal ? gFont : 0];
+  io.FontDefault = font.normal;
+  gBig = font.big;
   ImGui_ImplOpenGL3_NewFrame();
   ImGui::NewFrame();
   buildUi(io.DisplaySize.x, io.DisplaySize.y);
