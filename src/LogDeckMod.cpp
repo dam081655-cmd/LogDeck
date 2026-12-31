@@ -18,6 +18,7 @@
 
 #include "imgui.h"
 #include "imgui_impl_opengl3.h"
+#include "imgui_internal.h"
 #include "pl/Input.hpp"
 #include "pl/Mod.hpp"
 #include "pl/ModMenu.hpp"
@@ -332,18 +333,64 @@ void job(const char *name) {
   gWake.notify_one();
 }
 
-const ImVec4 kAccent(0.16f, 0.78f, 0.66f, 1.0f);
+struct Theme {
+  const char *name;
+  ImVec4 bg, panel, item, text, accent;
+};
+const Theme kThemes[] = {
+    {"Black & White", {.04f, .04f, .04f, .97f}, {0, 0, 0, 1}, {.13f, .13f, .13f, 1}, {.95f, .95f, .95f, 1}, {1, 1, 1, 1}},
+    {"Light", {.96f, .96f, .96f, .98f}, {1, 1, 1, 1}, {.87f, .87f, .87f, 1}, {.07f, .07f, .07f, 1}, {.05f, .05f, .05f, 1}},
+    {"Teal", {.07f, .09f, .12f, .97f}, {.04f, .05f, .07f, 1}, {.14f, .17f, .22f, 1}, {.90f, .93f, .96f, 1}, {.16f, .78f, .66f, 1}},
+    {"Blue", {.06f, .08f, .14f, .97f}, {.03f, .04f, .09f, 1}, {.12f, .16f, .28f, 1}, {.90f, .93f, 1, 1}, {.36f, .62f, 1, 1}},
+    {"Purple", {.09f, .06f, .13f, .97f}, {.05f, .03f, .08f, 1}, {.20f, .13f, .28f, 1}, {.95f, .91f, 1, 1}, {.72f, .48f, 1, 1}},
+    {"Red", {.11f, .05f, .06f, .97f}, {.07f, .02f, .03f, 1}, {.24f, .11f, .13f, 1}, {1, .92f, .92f, 1}, {1, .36f, .40f, 1}},
+};
+constexpr int kThemeCount = static_cast<int>(sizeof(kThemes) / sizeof(kThemes[0]));
+int gTheme = 0;
 
-// Logo LogDeck: kotak membulat + tiga baris "log".
+ImVec4 mix(const ImVec4 &a, const ImVec4 &b, float t) {
+  return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w);
+}
+
+// Warna tulisan di atas warna aksen (hitam atau putih).
+ImVec4 inkOn(const ImVec4 &c) {
+  return c.x * .3f + c.y * .59f + c.z * .11f > .5f ? ImVec4(0, 0, 0, 1) : ImVec4(1, 1, 1, 1);
+}
+
+void applyTheme() {
+  const Theme &t = kThemes[gTheme];
+  ImVec4 *c = ImGui::GetStyle().Colors;
+  c[ImGuiCol_WindowBg] = c[ImGuiCol_PopupBg] = t.bg;
+  c[ImGuiCol_ChildBg] = c[ImGuiCol_ScrollbarBg] = t.panel;
+  c[ImGuiCol_Text] = t.text;
+  c[ImGuiCol_TextDisabled] = mix(t.text, t.bg, .45f);
+  c[ImGuiCol_Border] = c[ImGuiCol_Separator] = mix(t.item, t.text, .15f);
+  c[ImGuiCol_FrameBg] = c[ImGuiCol_Button] = c[ImGuiCol_Tab] = t.item;
+  c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_ButtonHovered] = c[ImGuiCol_TabHovered] = mix(t.item, t.accent, .18f);
+  c[ImGuiCol_FrameBgActive] = c[ImGuiCol_ButtonActive] = c[ImGuiCol_TabSelected] = mix(t.item, t.accent, .32f);
+  c[ImGuiCol_TabSelectedOverline] = c[ImGuiCol_ScrollbarGrabActive] = t.accent;
+  c[ImGuiCol_ScrollbarGrab] = mix(t.panel, t.accent, .35f);
+  c[ImGuiCol_ScrollbarGrabHovered] = mix(t.panel, t.accent, .6f);
+  c[ImGuiCol_TextSelectedBg] = c[ImGuiCol_ResizeGrip] = ImVec4(t.accent.x, t.accent.y, t.accent.z, .35f);
+}
+
+// Logo: kotak membulat dengan tiga baris "log" yang bergerak.
 void drawLogo(ImDrawList *d, ImVec2 p, float s) {
-  d->AddRectFilled(p, ImVec2(p.x + s, p.y + s), ImGui::GetColorU32(kAccent), s * 0.26f);
-  const ImU32 ink = IM_COL32(10, 24, 28, 255);
-  const float widths[] = {0.56f, 0.38f, 0.48f};
+  const ImVec4 &accent = kThemes[gTheme].accent;
+  const ImU32 fill = ImGui::GetColorU32(accent), ink = ImGui::GetColorU32(inkOn(accent));
+  d->AddRectFilled(p, ImVec2(p.x + s, p.y + s), fill, s * 0.28f);
+  const float time = static_cast<float>(ImGui::GetTime());
   for (int i = 0; i < 3; ++i) {
     const float y = p.y + s * (0.30f + 0.20f * i);
+    const float length = 0.28f + 0.20f * (0.5f + 0.5f * ImSin(time * 2.2f + i * 1.9f));
     d->AddCircleFilled(ImVec2(p.x + s * 0.23f, y), s * 0.055f, ink);
-    d->AddLine(ImVec2(p.x + s * 0.36f, y), ImVec2(p.x + s * (0.30f + widths[i]), y), ink, s * 0.09f);
+    d->AddLine(ImVec2(p.x + s * 0.36f, y), ImVec2(p.x + s * (0.36f + length), y), ink, s * 0.09f);
   }
+}
+
+// Bergerak halus menuju target.
+void approach(float &value, float target) {
+  value += (target - value) * ImMin(ImGui::GetIO().DeltaTime * 14.0f, 1.0f);
 }
 
 // Geser jendela aktif selama item terakhir ditahan.
@@ -356,11 +403,13 @@ void dragWindow() {
 // Tombol pilihan; yang aktif diberi warna aksen.
 bool chip(const char *label, bool active, float width) {
   if (active) {
-    ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.04f, 0.09f, 0.11f, 1.0f));
+    const ImVec4 &accent = kThemes[gTheme].accent;
+    ImGui::PushStyleColor(ImGuiCol_Button, accent);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, accent);
+    ImGui::PushStyleColor(ImGuiCol_Text, inkOn(accent));
   }
   const bool pressed = ImGui::Button(label, ImVec2(width, 0));
-  if (active) ImGui::PopStyleColor(2);
+  if (active) ImGui::PopStyleColor(3);
   return pressed;
 }
 
@@ -410,9 +459,10 @@ void logTab() {
   if (gViewLog.empty()) ImGui::TextDisabled("No log lines to show.");
   for (const auto &line : gViewLog) {
     const char level = line[0];
-    const ImVec4 color = level == 'E' || level == 'F' ? ImVec4(1, .42f, .42f, 1)
-                         : level == 'W'               ? ImVec4(1, .82f, .40f, 1)
-                                                      : ImVec4(.88f, .91f, .94f, 1);
+    const bool light = kThemes[gTheme].bg.x > .5f;
+    const ImVec4 color = level == 'E' || level == 'F' ? ImVec4(light ? .75f : 1.0f, light ? .05f : .42f, light ? .05f : .42f, 1)
+                         : level == 'W'               ? ImVec4(light ? .60f : 1.0f, light ? .40f : .82f, light ? .0f : .40f, 1)
+                                                      : kThemes[gTheme].text;
     ImGui::PushStyleColor(ImGuiCol_Text, color);
     ImGui::TextWrapped("%s", line.c_str());
     ImGui::PopStyleColor();
@@ -442,70 +492,123 @@ void scriptTab(float h) {
   ImGui::EndChild();
 }
 
+void themeTab() {
+  ImGui::TextDisabled("Choose a theme");
+  for (int i = 0; i < kThemeCount; ++i) {
+    ImGui::PushID(i);
+    const float height = ImGui::GetFrameHeight() * 1.2f;
+    ImGui::PushStyleColor(ImGuiCol_Button, kThemes[i].accent);
+    if (ImGui::Button("##swatch", ImVec2(height, height))) gTheme = i + kThemeCount;
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (ImGui::Button(kThemes[i].name, ImVec2(-1, height))) gTheme = i + kThemeCount;
+    ImGui::PopID();
+    if (gTheme >= kThemeCount) { // baru dipilih: terapkan dan simpan
+      gTheme -= kThemeCount;
+      applyTheme();
+      if (FILE *file = std::fopen((gModDir + "/theme.txt").c_str(), "w")) {
+        std::fprintf(file, "%d", gTheme);
+        std::fclose(file);
+      }
+    }
+  }
+}
+
 // Tombol logo melayang: tap untuk buka/tutup, tahan lalu geser untuk pindah.
 void logoButton(float w, float h, std::vector<ImVec4> &rects) {
   static bool moved = false;
-  const float size = h * 0.11f;
+  static float press = 0;
+  const float size = h * 0.11f, pad = size * 0.18f;
   ImGui::SetNextWindowPos(ImVec2(w * 0.03f, h * 0.32f), ImGuiCond_FirstUseEver);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
   ImGui::Begin("##logo", nullptr,
                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                    ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove);
   const ImVec2 p = ImGui::GetCursorScreenPos();
-  ImGui::InvisibleButton("logo", ImVec2(size, size));
+  ImGui::InvisibleButton("logo", ImVec2(size + pad * 2, size + pad * 2));
   if (ImGui::IsItemActivated()) moved = false;
   if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0)) {
     moved = true;
     dragWindow();
   }
   if (ImGui::IsItemDeactivated() && !moved) gOpen = !gOpen;
-  drawLogo(ImGui::GetWindowDrawList(), p, size);
+  approach(press, ImGui::IsItemActive() ? 1.0f : 0.0f);
+  ImDrawList *d = ImGui::GetWindowDrawList();
+  const float shrink = size * 0.08f * press;
+  drawLogo(d, ImVec2(p.x + pad + shrink, p.y + pad + shrink), size - shrink * 2);
+  // cincin berdenyut saat jendela tertutup
+  if (!gOpen) {
+    const float wave = ImFmod(static_cast<float>(ImGui::GetTime()) * 0.7f, 1.0f);
+    ImVec4 ring = kThemes[gTheme].accent;
+    ring.w = 0.6f * (1.0f - wave);
+    const float grow = pad * wave;
+    d->AddRect(ImVec2(p.x + pad - grow, p.y + pad - grow), ImVec2(p.x + pad + size + grow, p.y + pad + size + grow),
+               ImGui::GetColorU32(ring), size * 0.3f, 0, 3.0f);
+  }
   addRect(rects);
   ImGui::End();
   ImGui::PopStyleVar();
 }
 
-void mainWindow(float w, float h, std::vector<ImVec4> &rects) {
-  ImGui::SetNextWindowPos(ImVec2(w * 0.18f, h * 0.06f), ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowSize(ImVec2(w * 0.62f, h * 0.82f), ImGuiCond_FirstUseEver);
+void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
+  static ImVec2 position(-1, -1);
+  if (position.x < 0) position = ImVec2(w * 0.18f, h * 0.06f);
+  ImGui::SetNextWindowPos(ImVec2(position.x, position.y + (1.0f - anim) * h * 0.07f));
+  ImGui::SetNextWindowSize(ImVec2(w * 0.62f, h * 0.84f), ImGuiCond_FirstUseEver);
+  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, anim);
   ImGui::Begin("##logdeck", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove);
-  addRect(rects);
+  if (gOpen) addRect(rects);
 
   // Header: logo + nama, sekaligus pegangan untuk menggeser.
-  const float bar = ImGui::GetFrameHeight();
+  const float bar = ImGui::GetFrameHeight() * 1.2f;
   const ImVec2 p = ImGui::GetCursorScreenPos();
   const float width = ImGui::GetContentRegionAvail().x;
-  ImGui::InvisibleButton("header", ImVec2(width - bar * 1.6f, bar));
-  dragWindow();
+  ImGui::InvisibleButton("header", ImVec2(width - bar - ImGui::GetStyle().ItemSpacing.x, bar));
+  if (ImGui::IsItemActive()) {
+    position.x = ImClamp(position.x + ImGui::GetIO().MouseDelta.x, 0.0f, w * 0.8f);
+    position.y = ImClamp(position.y + ImGui::GetIO().MouseDelta.y, 0.0f, h * 0.8f);
+  }
   ImDrawList *d = ImGui::GetWindowDrawList();
   drawLogo(d, p, bar);
   const float textY = p.y + (bar - ImGui::GetFontSize()) * 0.5f;
-  d->AddText(ImVec2(p.x + bar * 1.35f, textY), IM_COL32_WHITE, "LogDeck");
-  ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - bar * 1.3f);
-  if (ImGui::Button("X", ImVec2(bar * 1.3f, bar))) gOpen = false;
-  ImGui::Separator();
+  d->AddText(ImVec2(p.x + bar * 1.3f, textY), ImGui::GetColorU32(ImGuiCol_Text), "LogDeck");
+  ImGui::SameLine();
+  if (ImGui::Button("X", ImVec2(bar, bar))) gOpen = false;
+  // garis aksen yang tumbuh saat dibuka
+  const ImVec2 line = ImGui::GetCursorScreenPos();
+  d->AddRectFilled(line, ImVec2(line.x + width * anim, line.y + 3), ImGui::GetColorU32(kThemes[gTheme].accent));
+  ImGui::Dummy(ImVec2(0, 3));
 
   {
     std::lock_guard<std::mutex> lock(gMutex);
+    static int current = 0;
+    static float fade = 1;
     if (ImGui::BeginTabBar("tabs")) {
-      if (ImGui::BeginTabItem("Log")) {
-        logTab();
-        ImGui::EndTabItem();
-      }
-      if (ImGui::BeginTabItem("Script")) {
-        scriptTab(h);
+      const char *names[] = {"Logs", "Script", "Theme"};
+      for (int i = 0; i < 3; ++i) {
+        if (!ImGui::BeginTabItem(names[i])) continue;
+        if (current != i) current = i, fade = 0;
+        approach(fade, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, anim * fade);
+        if (i == 0) logTab();
+        if (i == 1) scriptTab(h);
+        if (i == 2) themeTab();
+        ImGui::PopStyleVar();
         ImGui::EndTabItem();
       }
       ImGui::EndTabBar();
     }
   }
   ImGui::End();
+  ImGui::PopStyleVar();
 }
 
 void buildUi(float w, float h) {
   std::vector<ImVec4> rects;
   logoButton(w, h, rects);
-  if (gOpen) mainWindow(w, h, rects);
+  static float anim = 0;
+  approach(anim, gOpen ? 1.0f : 0.0f);
+  if (gOpen || anim > 0.02f) mainWindow(w, h, ImMax(anim, 0.01f), rects);
   std::lock_guard<std::mutex> lock(gMutex);
   gRects = std::move(rects);
   const bool want = ImGui::GetIO().WantTextInput;
@@ -532,24 +635,21 @@ void setupLook(float h) {
 
   ImGui::StyleColorsDark();
   ImGuiStyle &style = ImGui::GetStyle();
-  style.WindowRounding = 10;
+  style.WindowRounding = 14;
+  style.WindowBorderSize = 1;
   style.ChildRounding = style.FrameRounding = style.TabRounding = 6;
   style.WindowPadding = ImVec2(10, 10);
   style.FramePadding = ImVec2(8, 7);
   style.ItemSpacing = ImVec2(6, 6);
-  style.ScrollbarSize = 18;
+  style.ScrollbarSize = 6;
   style.ScrollbarRounding = 8;
   style.ScaleAllSizes(h / 400.0f);
-  ImVec4 *c = style.Colors;
-  c[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.09f, 0.12f, 0.96f);
-  c[ImGuiCol_ChildBg] = ImVec4(0.04f, 0.05f, 0.07f, 1.0f);
-  c[ImGuiCol_Border] = ImVec4(0.18f, 0.22f, 0.28f, 1.0f);
-  c[ImGuiCol_FrameBg] = c[ImGuiCol_Button] = c[ImGuiCol_Tab] = ImVec4(0.14f, 0.17f, 0.22f, 1.0f);
-  c[ImGuiCol_ButtonHovered] = c[ImGuiCol_TabHovered] = ImVec4(0.19f, 0.25f, 0.31f, 1.0f);
-  c[ImGuiCol_ButtonActive] = c[ImGuiCol_TabSelected] = ImVec4(0.11f, 0.45f, 0.40f, 1.0f);
-  c[ImGuiCol_TabSelectedOverline] = kAccent;
-  c[ImGuiCol_ScrollbarGrab] = ImVec4(0.16f, 0.55f, 0.48f, 1.0f);
-  c[ImGuiCol_ScrollbarGrabHovered] = c[ImGuiCol_ScrollbarGrabActive] = kAccent;
+  if (FILE *file = std::fopen((gModDir + "/theme.txt").c_str(), "r")) {
+    int saved = 0;
+    if (std::fscanf(file, "%d", &saved) == 1 && saved >= 0 && saved < kThemeCount) gTheme = saved;
+    std::fclose(file);
+  }
+  applyTheme();
 }
 
 void render(EGLDisplay display, EGLSurface surface) {
