@@ -50,6 +50,7 @@ std::deque<std::string> gViewLog, gViewOut; // salinan untuk GUI
 // Hanya disentuh thread worker.
 std::deque<std::string> gLog, gOut;
 double gClearedAt = 0;
+std::string gStatus, gViewStatus = "waiting for logs"; // gViewStatus dijaga gMutex
 std::string gModDir;
 lua_State *gLua = nullptr;
 Clock::time_point gDeadline;
@@ -74,14 +75,23 @@ void readLog(const Settings &s) {
   char cmd[96];
   std::snprintf(cmd, sizeof(cmd), "logcat -d -v epoch --pid=%d -t 500 2>&1", getpid());
   FILE *pipe = popen(cmd, "r");
-  if (!pipe) return;
+  if (!pipe) {
+    gStatus = "cannot run logcat";
+    return;
+  }
+  int total = 0;
+  std::string other;
   gLog.clear();
   char line[1024];
   while (std::fgets(line, sizeof(line), pipe)) {
     double time = 0;
     int pid = 0, tid = 0, offset = 0;
     char level = 0;
-    if (std::sscanf(line, "%lf %d %d %c %n", &time, &pid, &tid, &level, &offset) < 4) continue;
+    if (std::sscanf(line, "%lf %d %d %c %n", &time, &pid, &tid, &level, &offset) < 4) {
+      if (line[0] != '-') other = line;
+      continue;
+    }
+    ++total;
     if (time <= gClearedAt || rank(level) < rank(s.level[0])) continue;
     std::string text = std::string(1, level) + " " + (line + offset);
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
@@ -90,6 +100,8 @@ void readLog(const Settings &s) {
     if (gLog.size() > 300) gLog.pop_front();
   }
   pclose(pipe);
+  gStatus = "read " + std::to_string(total) + " lines, showing " + std::to_string(gLog.size());
+  if (total == 0 && !other.empty()) gStatus += " | " + other;
 }
 
 int luaPrint(lua_State *L) {
@@ -121,7 +133,7 @@ int luaLogs(lua_State *L) {
 
 // Hentikan script yang jalan lebih dari 2 detik (mis. while true).
 void limit(lua_State *L, lua_Debug *) {
-  if (Clock::now() > gDeadline) luaL_error(L, "script dihentikan: lebih dari 2 detik");
+  if (Clock::now() > gDeadline) luaL_error(L, "script stopped: ran longer than 2 seconds");
 }
 
 void resetLua() {
@@ -170,7 +182,7 @@ void runFile() {
     run(code);
     return;
   }
-  out("script.lua tidak ketemu / tidak bisa dibaca");
+  out("script.lua not found or not readable");
 }
 
 void save() {
@@ -179,10 +191,10 @@ void save() {
     if (!file) continue;
     for (const auto &line : gLog) std::fprintf(file, "%s\n", line.c_str());
     std::fclose(file);
-    out("tersimpan: " + path);
+    out("saved: " + path);
     return;
   }
-  out("gagal menyimpan log");
+  out("failed to save log");
 }
 
 void worker() {
@@ -198,7 +210,8 @@ void worker() {
       if (job == "run") run(s.code);
       if (job == "file") runFile();
       if (job == "save") save();
-      if (job == "reset") resetLua(), out("Lua di-reset");
+      if (job == "clearout") gOut.clear();
+      if (job == "reset") resetLua(), out("Lua reset");
       if (job == "clear") {
         timespec now{};
         clock_gettime(CLOCK_REALTIME, &now);
@@ -213,6 +226,7 @@ void worker() {
     lock.lock();
     gViewLog = gLog;
     gViewOut = gOut;
+    gViewStatus = gStatus;
     if (keyboard != gWantText) {
       keyboard = gWantText;
       lock.unlock();
@@ -242,7 +256,7 @@ EGLContext gContext = EGL_NO_CONTEXT;
 EGLBoolean (*gSwap)(EGLDisplay, EGLSurface) = nullptr;
 pl::memory::HookHandle gSwapHook;
 bool gOpen = false;
-char gCode[4096] = "print('halo')";
+char gCode[4096] = "print('hello')";
 char gFilter[100] = "";
 int gLevel = 0;
 
@@ -306,11 +320,6 @@ void feedInput(ImGuiIO &io) {
   }
 }
 
-void dragScroll() {
-  if (ImGui::IsWindowHovered() && ImGui::IsMouseDragging(0))
-    ImGui::SetScrollY(ImGui::GetScrollY() - ImGui::GetIO().MouseDelta.y);
-}
-
 void addRect(std::vector<ImVec4> &rects) {
   const ImVec2 p = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
   rects.emplace_back(p.x, p.y, p.x + size.x, p.y + size.y);
@@ -323,24 +332,87 @@ void job(const char *name) {
   gWake.notify_one();
 }
 
-void logTab(float w) {
-  ImGui::Checkbox("Pause", &gSet.pause);
+const ImVec4 kAccent(0.16f, 0.78f, 0.66f, 1.0f);
+
+// Logo LogDeck: kotak membulat + tiga baris "log".
+void drawLogo(ImDrawList *d, ImVec2 p, float s) {
+  d->AddRectFilled(p, ImVec2(p.x + s, p.y + s), ImGui::GetColorU32(kAccent), s * 0.26f);
+  const ImU32 ink = IM_COL32(10, 24, 28, 255);
+  const float widths[] = {0.56f, 0.38f, 0.48f};
+  for (int i = 0; i < 3; ++i) {
+    const float y = p.y + s * (0.30f + 0.20f * i);
+    d->AddCircleFilled(ImVec2(p.x + s * 0.23f, y), s * 0.055f, ink);
+    d->AddLine(ImVec2(p.x + s * 0.36f, y), ImVec2(p.x + s * (0.30f + widths[i]), y), ink, s * 0.09f);
+  }
+}
+
+// Geser jendela aktif selama item terakhir ditahan.
+void dragWindow() {
+  if (!ImGui::IsItemActive()) return;
+  const ImVec2 p = ImGui::GetWindowPos(), d = ImGui::GetIO().MouseDelta;
+  ImGui::SetWindowPos(ImVec2(p.x + d.x, p.y + d.y));
+}
+
+// Tombol pilihan; yang aktif diberi warna aksen.
+bool chip(const char *label, bool active, float width) {
+  if (active) {
+    ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.04f, 0.09f, 0.11f, 1.0f));
+  }
+  const bool pressed = ImGui::Button(label, ImVec2(width, 0));
+  if (active) ImGui::PopStyleColor(2);
+  return pressed;
+}
+
+// Area gulir: scrollbar selalu tampil, isi juga bisa digeser dengan jari.
+void beginScroll(const char *id) {
+  ImGui::BeginChild(id, ImVec2(0, 0), ImGuiChildFlags_Borders, ImGuiWindowFlags_AlwaysVerticalScrollbar);
+}
+
+void dragScroll() {
+  // jangan bentrok dengan geseran pada scrollbar
+  const float edge = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().ScrollbarSize;
+  if (ImGui::IsWindowHovered() && ImGui::IsMouseDragging(0) && ImGui::GetIO().MouseClickedPos[0].x < edge)
+    ImGui::SetScrollY(ImGui::GetScrollY() - ImGui::GetIO().MouseDelta.y);
+}
+
+void logTab() {
+  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const float third = (ImGui::GetContentRegionAvail().x - gap * 2) / 3;
+  if (ImGui::Button(gSet.pause ? "Resume" : "Pause", ImVec2(third, 0))) gSet.pause = !gSet.pause;
   ImGui::SameLine();
-  if (ImGui::Button("Bersihkan")) job("clear");
+  if (ImGui::Button("Clear", ImVec2(third, 0))) job("clear");
   ImGui::SameLine();
-  if (ImGui::Button("Simpan")) job("save");
-  ImGui::SetNextItemWidth(w * 0.1f);
-  if (ImGui::Combo("Level", &gLevel, "V\0D\0I\0W\0E\0")) gSet.level = std::string(1, "VDIWE"[gLevel]);
+  if (ImGui::Button("Save to file", ImVec2(third, 0))) job("save");
+
+  const char *names[] = {"All", "Debug", "Info", "Warn", "Error"};
+  const char *codes[] = {"V", "D", "I", "W", "E"};
+  const float fifth = (ImGui::GetContentRegionAvail().x - gap * 4) / 5;
+  for (int i = 0; i < 5; ++i) {
+    if (i) ImGui::SameLine();
+    if (chip(names[i], gLevel == i, fifth)) {
+      gLevel = i;
+      gSet.level = codes[i];
+    }
+  }
+
+  ImGui::SetNextItemWidth(-ImGui::GetFrameHeight() * 2 - gap);
+  if (ImGui::InputTextWithHint("##search", "Search logs...", gFilter, sizeof(gFilter))) gSet.filter = gFilter;
   ImGui::SameLine();
-  ImGui::SetNextItemWidth(w * 0.22f);
-  if (ImGui::InputText("Cari", gFilter, sizeof(gFilter))) gSet.filter = gFilter;
-  ImGui::BeginChild("isi");
+  if (ImGui::Button("Reset", ImVec2(-1, 0))) {
+    gFilter[0] = 0;
+    gSet.filter.clear();
+  }
+
+  ImGui::TextDisabled("%s%s", gSet.pause ? "PAUSED | " : "", gViewStatus.c_str());
+  beginScroll("log");
   const bool bottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 5.0f;
+  if (gViewLog.empty()) ImGui::TextDisabled("No log lines to show.");
   for (const auto &line : gViewLog) {
     const char level = line[0];
-    const ImVec4 color = level == 'E' || level == 'F' ? ImVec4(1, .35f, .35f, 1)
-                         : level == 'W'               ? ImVec4(1, .85f, .35f, 1)
-                                                      : ImVec4(1, 1, 1, 1);
+    const ImVec4 color = level == 'E' || level == 'F' ? ImVec4(1, .42f, .42f, 1)
+                         : level == 'W'               ? ImVec4(1, .82f, .40f, 1)
+                                                      : ImVec4(.88f, .91f, .94f, 1);
     ImGui::PushStyleColor(ImGuiCol_Text, color);
     ImGui::TextWrapped("%s", line.c_str());
     ImGui::PopStyleColor();
@@ -351,36 +423,73 @@ void logTab(float w) {
 }
 
 void scriptTab(float h) {
-  ImGui::InputTextMultiline("##kode", gCode, sizeof(gCode), ImVec2(-1, h * 0.25f));
-  if (ImGui::Button("Run")) job("run");
+  ImGui::TextDisabled("Lua code");
+  ImGui::InputTextMultiline("##code", gCode, sizeof(gCode), ImVec2(-1, h * 0.22f));
+  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const float quarter = (ImGui::GetContentRegionAvail().x - gap * 3) / 4;
+  if (chip("Run", true, quarter)) job("run");
   ImGui::SameLine();
-  if (ImGui::Button("Run script.lua")) job("file");
+  if (ImGui::Button("Run file", ImVec2(quarter, 0))) job("file");
   ImGui::SameLine();
-  if (ImGui::Button("Reset Lua")) job("reset");
-  ImGui::BeginChild("hasil");
+  if (ImGui::Button("Reset Lua", ImVec2(quarter, 0))) job("reset");
+  ImGui::SameLine();
+  if (ImGui::Button("Clear output", ImVec2(quarter, 0))) job("clearout");
+  ImGui::TextDisabled("Output");
+  beginScroll("output");
+  if (gViewOut.empty()) ImGui::TextDisabled("Press Run to see results here.");
   for (const auto &line : gViewOut) ImGui::TextWrapped("%s", line.c_str());
   dragScroll();
   ImGui::EndChild();
 }
 
-void buildUi(float w, float h) {
-  std::vector<ImVec4> rects;
-  ImGui::SetNextWindowPos(ImVec2(w * 0.02f, h * 0.3f), ImGuiCond_FirstUseEver);
-  ImGui::Begin("##tombol", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize);
-  if (ImGui::Button(gOpen ? "TUTUP" : "LOG", ImVec2(h * 0.14f, h * 0.09f))) gOpen = !gOpen;
+// Tombol logo melayang: tap untuk buka/tutup, tahan lalu geser untuk pindah.
+void logoButton(float w, float h, std::vector<ImVec4> &rects) {
+  static bool moved = false;
+  const float size = h * 0.11f;
+  ImGui::SetNextWindowPos(ImVec2(w * 0.03f, h * 0.32f), ImGuiCond_FirstUseEver);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+  ImGui::Begin("##logo", nullptr,
+               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                   ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove);
+  const ImVec2 p = ImGui::GetCursorScreenPos();
+  ImGui::InvisibleButton("logo", ImVec2(size, size));
+  if (ImGui::IsItemActivated()) moved = false;
+  if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0)) {
+    moved = true;
+    dragWindow();
+  }
+  if (ImGui::IsItemDeactivated() && !moved) gOpen = !gOpen;
+  drawLogo(ImGui::GetWindowDrawList(), p, size);
   addRect(rects);
   ImGui::End();
+  ImGui::PopStyleVar();
+}
 
-  const bool shown = gOpen;
-  if (shown) {
-    ImGui::SetNextWindowPos(ImVec2(w * 0.18f, h * 0.05f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(w * 0.64f, h * 0.8f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("LogDeck", &gOpen, ImGuiWindowFlags_NoCollapse);
-    addRect(rects);
+void mainWindow(float w, float h, std::vector<ImVec4> &rects) {
+  ImGui::SetNextWindowPos(ImVec2(w * 0.18f, h * 0.06f), ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize(ImVec2(w * 0.62f, h * 0.82f), ImGuiCond_FirstUseEver);
+  ImGui::Begin("##logdeck", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove);
+  addRect(rects);
+
+  // Header: logo + nama, sekaligus pegangan untuk menggeser.
+  const float bar = ImGui::GetFrameHeight();
+  const ImVec2 p = ImGui::GetCursorScreenPos();
+  const float width = ImGui::GetContentRegionAvail().x;
+  ImGui::InvisibleButton("header", ImVec2(width - bar * 1.6f, bar));
+  dragWindow();
+  ImDrawList *d = ImGui::GetWindowDrawList();
+  drawLogo(d, p, bar);
+  const float textY = p.y + (bar - ImGui::GetFontSize()) * 0.5f;
+  d->AddText(ImVec2(p.x + bar * 1.35f, textY), IM_COL32_WHITE, "LogDeck");
+  ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - bar * 1.3f);
+  if (ImGui::Button("X", ImVec2(bar * 1.3f, bar))) gOpen = false;
+  ImGui::Separator();
+
+  {
     std::lock_guard<std::mutex> lock(gMutex);
     if (ImGui::BeginTabBar("tabs")) {
       if (ImGui::BeginTabItem("Log")) {
-        logTab(w);
+        logTab();
         ImGui::EndTabItem();
       }
       if (ImGui::BeginTabItem("Script")) {
@@ -390,7 +499,13 @@ void buildUi(float w, float h) {
       ImGui::EndTabBar();
     }
   }
-  if (shown) ImGui::End();
+  ImGui::End();
+}
+
+void buildUi(float w, float h) {
+  std::vector<ImVec4> rects;
+  logoButton(w, h, rects);
+  if (gOpen) mainWindow(w, h, rects);
   std::lock_guard<std::mutex> lock(gMutex);
   gRects = std::move(rects);
   const bool want = ImGui::GetIO().WantTextInput;
@@ -398,6 +513,43 @@ void buildUi(float w, float h) {
     gWantText = want;
     gWake.notify_one(); // worker yang membuka/menutup keyboard
   }
+}
+
+// Font halus dari sistem Android + tema gelap membulat.
+void setupLook(float h) {
+  ImGuiIO &io = ImGui::GetIO();
+  const float size = h / 30.0f;
+  ImFont *font = nullptr;
+  for (const char *path : {"/system/fonts/Roboto-Regular.ttf", "/system/fonts/DroidSans.ttf"}) {
+    if (access(path, R_OK) == 0) font = io.Fonts->AddFontFromFileTTF(path, size);
+    if (font) break;
+  }
+  if (!font) {
+    ImFontConfig fallback;
+    fallback.SizePixels = size;
+    io.Fonts->AddFontDefault(&fallback);
+  }
+
+  ImGui::StyleColorsDark();
+  ImGuiStyle &style = ImGui::GetStyle();
+  style.WindowRounding = 10;
+  style.ChildRounding = style.FrameRounding = style.TabRounding = 6;
+  style.WindowPadding = ImVec2(10, 10);
+  style.FramePadding = ImVec2(8, 7);
+  style.ItemSpacing = ImVec2(6, 6);
+  style.ScrollbarSize = 18;
+  style.ScrollbarRounding = 8;
+  style.ScaleAllSizes(h / 400.0f);
+  ImVec4 *c = style.Colors;
+  c[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.09f, 0.12f, 0.96f);
+  c[ImGuiCol_ChildBg] = ImVec4(0.04f, 0.05f, 0.07f, 1.0f);
+  c[ImGuiCol_Border] = ImVec4(0.18f, 0.22f, 0.28f, 1.0f);
+  c[ImGuiCol_FrameBg] = c[ImGuiCol_Button] = c[ImGuiCol_Tab] = ImVec4(0.14f, 0.17f, 0.22f, 1.0f);
+  c[ImGuiCol_ButtonHovered] = c[ImGuiCol_TabHovered] = ImVec4(0.19f, 0.25f, 0.31f, 1.0f);
+  c[ImGuiCol_ButtonActive] = c[ImGuiCol_TabSelected] = ImVec4(0.11f, 0.45f, 0.40f, 1.0f);
+  c[ImGuiCol_TabSelectedOverline] = kAccent;
+  c[ImGuiCol_ScrollbarGrab] = ImVec4(0.16f, 0.55f, 0.48f, 1.0f);
+  c[ImGuiCol_ScrollbarGrabHovered] = c[ImGuiCol_ScrollbarGrabActive] = kAccent;
 }
 
 void render(EGLDisplay display, EGLSurface surface) {
@@ -410,10 +562,7 @@ void render(EGLDisplay display, EGLSurface surface) {
     ImGui::SetCurrentContext(ImGui::CreateContext());
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    ImFontConfig font;
-    font.SizePixels = h / 32.0f;
-    io.Fonts->AddFontDefault(&font);
-    ImGui::GetStyle().ScaleAllSizes(h / 400.0f);
+    setupLook(static_cast<float>(h));
     ImGui_ImplOpenGL3_Init("#version 300 es");
     gContext = context;
   }
@@ -474,7 +623,7 @@ public:
     gQuit = false;
     if (!installGui()) return false;
     const bool ok = mm::ModuleBuilder(kId, "LogDeck")
-                        .description("Tombol LOG melayang: log game + Lua")
+                        .description("Floating game log viewer and Lua runner")
                         .defaultEnabled(true)
                         .onToggle([](std::string_view, bool enabled) {
                           std::lock_guard<std::mutex> lock(gMutex);
