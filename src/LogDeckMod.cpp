@@ -1402,15 +1402,15 @@ void scriptPage() {
 // Knob slider: mengembang, melar mengikuti gerak jari, lalu jadi lensa bening.
 void knob(ImDrawList *d, ImVec2 c, ImVec4 color);
 
-// Isi slider menyapu dari kiri saat baru terlihat (menu dibuka / ketemu pas scroll).
+int gSweepRound = 1; // naik saat ClickGUI dibuka atau menu kiri dipencet
+
+// Isi slider menyapu dari kiri sekali per putaran; scroll bolak-balik tidak mengulang.
 // Nilai mentok kiri (0) otomatis tidak bergerak. Panggil tepat setelah InvisibleButton.
 float sweep(float value) {
-  static std::unordered_map<ImGuiID, std::pair<float, int>> seen;
+  static std::unordered_map<ImGuiID, std::pair<float, int>> seen; // progres, putaran
   if (!ImGui::IsItemVisible()) return value;
-  auto &[t, frame] = seen[ImGui::GetItemID()];
-  const int now = ImGui::GetFrameCount();
-  if (now - frame > 1) t = 0;
-  frame = now;
+  auto &[t, round] = seen[ImGui::GetItemID()];
+  if (round != gSweepRound) t = 0, round = gSweepRound;
   t = ImGui::IsItemActive() ? 1 : ImMin(t + ImGui::GetIO().DeltaTime / .7f, 1.0f);
   const float left = 1 - t;
   return value * (1 - left * left * left);
@@ -2199,6 +2199,11 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
   static ImVec2 position(-1, -1);
   static int current = 0;
   static Spring marker, slide{1, 0};
+  static int lastFrame = 0;
+  static bool wasOpen = false;
+  if (ImGui::GetFrameCount() - lastFrame > 1 || (gOpen && !wasOpen)) ++gSweepRound; // menu baru dibuka
+  lastFrame = ImGui::GetFrameCount();
+  wasOpen = gOpen;
   if (position.x < 0) position = ImVec2(w * 0.17f, h * 0.05f);
   ImGui::SetNextWindowPos(position);
   static Spring wide{gSize[0]}, tall{gSize[1]};
@@ -2267,6 +2272,7 @@ void mainWindow(float w, float h, float anim, std::vector<ImVec4> &rects) {
     ImGui::SetCursorScreenPos(at);
     const bool pressed = tap(names[i], ImVec2(side - u * 1.15f, row));
     if (pressed && i == 3) gGearSpin = 0;
+    if (pressed) ++gSweepRound;
     if (pressed && current != i) current = i, slide = Spring{}, gEdit = false, gPageTime = 0;
     const float show = stagger(gMenuTime, i + 1), shift = (1 - show) * -u * 2;
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ImMax(show, .01f));
