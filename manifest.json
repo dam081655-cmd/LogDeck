@@ -2,6 +2,6 @@
   "type": "preload-native",
   "name": "LogDeck",
   "entry": "liblogdeck.so",
-  "author": "bro",
+  "author": "damxz",
   "version": "0.1.0"
 }

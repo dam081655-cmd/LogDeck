@@ -204,6 +204,44 @@ bool fromPlugin(const std::string &entry, char level) {
   return rank(level) >= rank('E') && (tag == "linker" || tag == "libc" || tag == "debug" || tag == "androidruntime");
 }
 
+// Cadangan kalau logcat dibatasi HP: tangkap log proses ini langsung dari liblog (Android 11+).
+struct LogMessage {
+  size_t size;
+  int32_t buffer, priority;
+  const char *tag, *file;
+  uint32_t line;
+  const char *message;
+};
+std::mutex gCapMutex;
+std::deque<std::string> gCaptured; // dijaga gCapMutex
+void (*gLogWrite)(LogMessage *) = nullptr;
+pl::memory::HookHandle gLogHook;
+
+// Jangan menulis log apa pun di sini: bisa berulang tanpa henti.
+void logDetour(LogMessage *m) {
+  if (m && m->message) {
+    timespec now{};
+    clock_gettime(CLOCK_REALTIME, &now);
+    const char level = m->priority >= 2 && m->priority <= 7 ? "VDIWEF"[m->priority - 2] : 'I';
+    char text[1024];
+    std::snprintf(text, sizeof(text), "%.3f %d %d %c %s: %s", now.tv_sec + now.tv_nsec / 1e9, getpid(), gettid(), level,
+                  m->tag ? m->tag : "?", m->message);
+    for (char *c = text; *c; ++c)
+      if (*c == '\n' || *c == '\r') *c = ' ';
+    std::lock_guard<std::mutex> lock(gCapMutex);
+    gCaptured.emplace_back(text);
+    if (gCaptured.size() > 2000) gCaptured.pop_front();
+  }
+  gLogWrite(m);
+}
+
+void installLogHook() {
+  void *lib = dlopen("liblog.so", RTLD_NOW);
+  void *target = lib ? dlsym(lib, "__android_log_write_log_message") : nullptr;
+  if (target)
+    gLogHook = pl::memory::HookHandle(target, reinterpret_cast<void *>(logDetour), reinterpret_cast<void **>(&gLogWrite));
+}
+
 void readLog(const Settings &s) {
   char cmd[96];
   // tanpa --pid: proses lain milik aplikasi ini (dan sesi sebelum crash) ikut terbaca
@@ -216,8 +254,21 @@ void readLog(const Settings &s) {
   int total = 0;
   std::string other;
   if (!s.pause) gLog.clear();
-  char line[1024];
-  while (std::fgets(line, sizeof(line), pipe)) {
+  std::vector<std::string> raw;
+  char buffer[1024];
+  int usable = 0;
+  while (std::fgets(buffer, sizeof(buffer), pipe)) {
+    raw.emplace_back(buffer);
+    if (buffer[0] != '-') ++usable;
+  }
+  pclose(pipe);
+  bool direct = false;
+  if (usable < 5) { // logcat kosong / dibatasi
+    std::lock_guard<std::mutex> lock(gCapMutex);
+    if (!gCaptured.empty()) raw.assign(gCaptured.begin(), gCaptured.end()), direct = true;
+  }
+  for (const auto &entry : raw) {
+    const char *line = entry.c_str();
     double time = 0;
     int pid = 0, tid = 0, offset = 0;
     char level = 0;
@@ -236,10 +287,10 @@ void readLog(const Settings &s) {
     gLog.push_back(std::move(text));
     if (gLog.size() > 300) gLog.pop_front();
   }
-  pclose(pipe);
   gPrimed = true;
   if (s.pause) return;
   gStatus = "read " + std::to_string(total) + " lines, showing " + std::to_string(gLog.size());
+  if (direct) gStatus += " (direct)";
   if (total == 0 && !other.empty()) gStatus += " | " + other;
 }
 
@@ -2424,6 +2475,7 @@ public:
 
   bool enable() {
     gQuit = false;
+    installLogHook();
     if (!installGui()) return false;
     const bool ok = mm::ModuleBuilder(kId, "LogDeck")
                         .description("Floating game log viewer and Lua runner")
@@ -2442,6 +2494,7 @@ public:
 
   bool disable() {
     gSwapHook.reset();
+    gLogHook.reset();
     {
       std::lock_guard<std::mutex> lock(gMutex);
       gQuit = true;
