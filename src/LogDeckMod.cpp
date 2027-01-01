@@ -613,6 +613,8 @@ struct Pane {
 std::vector<Pane> gPanes, gTopPanes; // hanya thread render; gTopPanes = kaca popup
 bool gGlass = true;
 float gClarity = .5f;
+float gDim = .35f, gBlur = .4f; // latar ClickGUI (bawaan)
+float gBack = 0;                // kekuatan latar frame ini, 0..1
 float gGlassHsv[3] = {.58f, .75f, 1}, gTint = 0;
 bool gRainbow = false;
 int gFont = 0, gTextStyle = 0;
@@ -700,7 +702,8 @@ GLuint makeProgram(const char *fragment) {
 }
 
 void drawGlass(int w, int h, const float *tintColor, const float *rim, const std::vector<Pane> &panes) {
-  if (!glassOn() || panes.empty()) return;
+  const bool backdrop = !gFx.failed && gBack > .01f && (gDim > .01f || gBlur > .01f);
+  if (!backdrop && (!glassOn() || panes.empty())) return;
   // state GL milik game disimpan dulu, dikembalikan di akhir
   GLint program, active, texture, sampler, vao, drawFbo, readFbo, view[4], blend[6];
   GLboolean mask[4], was[6];
@@ -771,6 +774,20 @@ void drawGlass(int w, int h, const float *tintColor, const float *rim, const std
     glViewport(0, 0, w, h);
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
+    if (backdrop) { // seluruh layar: buram dulu, lalu digelapkan (panel tidak ikut)
+      GLfloat old[4];
+      glGetFloatv(GL_BLEND_COLOR, old);
+      glUniform2f(uniform(gFx.blur, "uSize"), w, h);
+      glUniform2f(uniform(gFx.blur, "uStep"), 0, 0);
+      glBindTexture(GL_TEXTURE_2D, gFx.tex[1]);
+      glBlendColor(0, 0, 0, gBlur * gBack);
+      glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      glBlendColor(0, 0, 0, 1 - gDim * gBack);
+      glBlendFunc(GL_ZERO, GL_CONSTANT_ALPHA);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      glBlendColor(old[0], old[1], old[2], old[3]);
+    }
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(gFx.pane);
     glBindTexture(GL_TEXTURE_2D, gFx.tex[1]);
@@ -778,6 +795,7 @@ void drawGlass(int w, int h, const float *tintColor, const float *rim, const std
     glUniform3fv(uniform(gFx.pane, "uColor"), 1, tintColor);
     glUniform4fv(uniform(gFx.pane, "uRim"), 1, rim);
     for (const Pane &p : panes) {
+      if (!glassOn()) break;
       const float m = p.unit * 2.5f, bottom = h - p.y - p.h;
       glUniform4f(uniform(gFx.pane, "uQuad"), (p.x - m) / w * 2 - 1, (bottom - m) / h * 2 - 1,
                   (p.x + p.w + m) / w * 2 - 1, (bottom + p.h + m) / h * 2 - 1);
@@ -880,6 +898,13 @@ void applyTheme() {
   c[ImGuiCol_ScrollbarGrabActive] = t.accent;
   c[ImGuiCol_TextSelectedBg] = ImVec4(t.accent.x, t.accent.y, t.accent.z, .35f);
   c[ImGuiCol_ResizeGrip] = c[ImGuiCol_ResizeGripHovered] = c[ImGuiCol_ResizeGripActive] = ImVec4(0, 0, 0, 0);
+}
+
+void saveGui() {
+  if (FILE *file = std::fopen((gModDir + "/gui.txt").c_str(), "w")) {
+    std::fprintf(file, "%f %f", gDim, gBlur);
+    std::fclose(file);
+  }
 }
 
 void saveTheme() {
@@ -1375,6 +1400,22 @@ void scriptPage() {
 }
 
 // Knob slider: mengembang, melar mengikuti gerak jari, lalu jadi lensa bening.
+void knob(ImDrawList *d, ImVec2 c, ImVec4 color);
+
+// Isi slider menyapu dari kiri saat baru terlihat (menu dibuka / ketemu pas scroll).
+// Nilai mentok kiri (0) otomatis tidak bergerak. Panggil tepat setelah InvisibleButton.
+float sweep(float value) {
+  static std::unordered_map<ImGuiID, std::pair<float, int>> seen;
+  if (!ImGui::IsItemVisible()) return value;
+  auto &[t, frame] = seen[ImGui::GetItemID()];
+  const int now = ImGui::GetFrameCount();
+  if (now - frame > 1) t = 0;
+  frame = now;
+  t = ImGui::IsItemActive() ? 1 : ImMin(t + ImGui::GetIO().DeltaTime / .7f, 1.0f);
+  const float left = 1 - t;
+  return value * (1 - left * left * left);
+}
+
 void knob(ImDrawList *d, ImVec2 c, ImVec4 color) {
   Anim &a = gAnim[ImGui::GetItemID()];
   const bool active = ImGui::IsItemActive();
@@ -1420,7 +1461,7 @@ void colorSlider(const char *name, float *color, int part) {
     d->AddRectFilledMultiColor(ImVec2(p.x + width * i / 6, mid - h / 2), ImVec2(p.x + width * (i + 1) / 6, mid + h / 2),
                                left, right, right, left);
   }
-  knob(d, ImVec2(p.x + width * color[part], mid), hsv(color));
+  knob(d, ImVec2(p.x + width * sweep(color[part]), mid), hsv(color));
 }
 
 void glassRow(float width) {
@@ -1445,8 +1486,9 @@ void glassRow(float width) {
     if (ImGui::IsItemActive()) gSliding = true, gClarity = ImClamp((ImGui::GetIO().MousePos.x - x) / wide, 0.0f, 1.0f);
     if (ImGui::IsItemDeactivated()) saveTheme();
     d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide, mid + 4), col(theme().text, .2f), 4);
-    d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide * gClarity, mid + 4), col(theme().accent), 4);
-    knob(d, ImVec2(x + wide * gClarity, mid), theme().accent);
+    const float shown = sweep(gClarity);
+    d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide * shown, mid + 4), col(theme().accent), 4);
+    knob(d, ImVec2(x + wide * shown, mid), theme().accent);
   }
   ImGui::SetCursorScreenPos(p);
   ImGui::Dummy(ImVec2(width, height));
@@ -1545,8 +1587,9 @@ void valueSlider(const char *id, float &value, float width) {
   if (ImGui::IsItemDeactivated()) saveButton();
   ImDrawList *d = ImGui::GetWindowDrawList();
   d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide, mid + 4), col(theme().text, .2f), 4);
-  d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide * value, mid + 4), col(theme().accent), 4);
-  knob(d, ImVec2(x + wide * value, mid), theme().accent);
+  const float shown = sweep(value);
+  d->AddRectFilled(ImVec2(x, mid - 4), ImVec2(x + wide * shown, mid + 4), col(theme().accent), 4);
+  knob(d, ImVec2(x + wide * shown, mid), theme().accent);
 }
 
 void floatingButtonSettings(float width) {
@@ -1664,13 +1707,27 @@ void textSettings(float width) {
   if (ImGui::IsItemDeactivated()) saveStyle();
 }
 
+void guiSettings(float width) {
+  const float u = unit();
+  ImGui::TextDisabled("ClickGUI dimming  %d%%", static_cast<int>(gDim * 100 + .5f));
+  valueSlider("guiDim", gDim, width);
+  if (ImGui::IsItemDeactivated()) saveGui();
+  ImGui::TextDisabled("ClickGUI background blur  %d%%", static_cast<int>(gBlur * 100 + .5f));
+  valueSlider("guiBlur", gBlur, width);
+  if (ImGui::IsItemDeactivated()) saveGui();
+  if (pill("Default", u * 6, 1)) gDim = .35f, gBlur = .4f, saveGui();
+  ImGui::Dummy(ImVec2(0, u * .5f));
+}
+
 void settingsPage() {
   const float u = unit(), width = ImGui::GetContentRegionAvail().x;
   const bool buttonHit = match("floating button pause menu transparency opacity size shape circle rounded square pill preview", 3);
   const bool colorHit = match("floating button colors yes no hue saturation brightness reset", 3);
   const bool panelHit = match("panel size width height edit resize", 3), uiHit = match("ui size scale zoom", 3);
   const bool textHit = match("text font animation style speed preview teks huruf", 3);
-  if (!buttonHit && !colorHit && !panelHit && !uiHit && !textHit) ImGui::TextDisabled("No results.");
+  const bool guiHit = match("clickgui dimming dim background blur gelap buram default", 3);
+  if (!buttonHit && !colorHit && !panelHit && !uiHit && !textHit && !guiHit) ImGui::TextDisabled("No results.");
+  if (guiHit) guiSettings(width);
   if (textHit) textSettings(width);
   if (buttonHit) floatingButtonSettings(width);
   if (colorHit) colorSettings(width);
@@ -1961,6 +2018,7 @@ void resetPage(int page) {
     const float base[3] = {.68f, .9f, 1};
     std::memcpy(gSize, base, sizeof(gSize));
     saveSize();
+    gDim = .35f, gBlur = .4f, saveGui();
     gButton = FloatingButton{};
     std::memcpy(gPick, kPick, sizeof(gPick));
     gButtonHome = true;
@@ -2363,6 +2421,11 @@ void setupLook(float h) {
     }
     std::fclose(file);
   }
+  if (FILE *file = std::fopen((gModDir + "/gui.txt").c_str(), "r")) {
+    float v[2] = {};
+    if (std::fscanf(file, "%f %f", v, v + 1) == 2) gDim = ImClamp(v[0], 0.0f, 1.0f), gBlur = ImClamp(v[1], 0.0f, 1.0f);
+    std::fclose(file);
+  }
   loadButton();
   applyTheme();
 }
@@ -2387,7 +2450,11 @@ void drawFrame(int w, int h) {
   ImDrawData under = *all;
   under.CmdLists.resize(split);
   under.CmdListsCount = split;
+  static float fade = 0;
+  fade += ((gOpen ? 1.0f : 0.0f) - fade) * ImMin(ImGui::GetIO().DeltaTime * 10, 1.0f);
+  gBack = fade;
   paintGlass(w, h, gPanes);
+  gBack = 0;
   ImGui_ImplOpenGL3_RenderDrawData(&under);
   if (split == all->CmdListsCount) return;
   ImDrawData over = *all;
